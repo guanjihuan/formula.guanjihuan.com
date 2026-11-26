@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>空状态示例：随机抽取、能画出来、文案与画面对得上</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>空状态示例：随机抽取、能画出来、文案与画面对得上</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+// ① 空状态的两个示例按钮写死在代码里（正弦/抛物线、心形线/螺线……）：
+//    入口被锁死在那两条曲线上，用户每次进来看到的都是同一张图。
+//    现在改成从池子里随机抽两条，每次空状态出现都可能换新花样。
+// ② 猴鞍面那条示例写成 x^3-3xy^2：解析器把 3xy 当成一个变量名 'xy'，
+//    整条公式取不到值 —— 点下去什么也画不出来（公式合法、错误条也不亮）。
+// ③ 示例的参数初值没写进参数表：文案说「三瓣玫瑰」，参数表里的 k 还是 1，
+//    画出来是五瓣，文案与画面对不上。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const { ES_POOL } = await import('../src/app/empty-examples.js');
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const st = app.state;
+  const labelOf = (kind) => new Set((ES_POOL[kind] || []).map((e) => e.label));
+  const btnTexts = () => [...win.document.querySelectorAll('#empty-state [data-es-slot]')]
+    .filter((b) => !b.hidden).map((b) => b.textContent);
+  const setText = (t) => {
+    st.plots = [{ id: 'p1', text: t, text2: '', visible: true }];
+    app.recompile(false, true, { skipResults: true });
+    app.plots.structuralChange();
+  };
+  const emptyVisible = () => {
+    const el = win.document.getElementById('empty-state');
+    return !!el && !el.hidden;
+  };
+
+  st.kind = 'cartesian';
+  await sleep(150);
+
+  // ① 每次空状态出现都换一组：连续两轮不能是同一对
+  const seen = [];
+  for (let i = 0; i < 6; i++) {
+    setText('\\sin(x)'); await sleep(60);
+    ok(!emptyVisible(), `第 ${i + 1} 轮：有公式时空状态收起`);
+    setText(''); await sleep(140);
+    ok(emptyVisible(), `第 ${i + 1} 轮：清空后空状态出现`);
+    const txts = btnTexts();
+    seen.push(txts.join(' / '));
+    ok(txts.length === 2, `第 ${i + 1} 轮：给出两个示例按钮`, JSON.stringify(txts));
+    for (const t of txts) {
+      const m = /^示例：(.+)$/.exec(t);
+      ok(!!m, `第 ${i + 1} 轮：按钮文案形如「示例：心形线」`, t);
+      ok(m && labelOf(st.kind).has(m[1]), `第 ${i + 1} 轮：示例属于当前坐标系的池子`, t);
+    }
+    const names = txts.map((t) => t.replace(/^示例：/, ''));
+    ok(names[0] !== names[1], `第 ${i + 1} 轮：两个示例不重复`, names.join(','));
+  }
+  ok(new Set(seen).size >= 3, '随机：六轮里出现过的示例组合不止一种', `${new Set(seen).size} 种`);
+  for (let i = 1; i < seen.length; i++) {
+    ok(seen[i] !== seen[i - 1], `随机：第 ${i + 1} 轮与上一轮不同`, `${seen[i - 1]} → ${seen[i]}`);
+  }
+
+  // ② 点示例：公式真的写进去了、画得出点（池子里的每一条都过一遍）
+  for (const kind of ['cartesian', 'polar', 'parametric', 'surface']) {
+    app.setKind(kind);
+    await sleep(200);
+    for (const ex of (ES_POOL[kind] || [])) {
+      const tag = `${kind}/${ex.label}`;
+      app._esPicks.set(kind, [ex]);
+      const btn = win.document.querySelector('#empty-state [data-es-slot="0"]');
+      btn.click();
+      await sleep(220);
+      ok(st.plots[0].text === ex.texts[0], `${tag}：公式写进了输入框`,
+        `${st.plots[0].text} ≠ ${ex.texts[0]}`);
+      ok((st.plots[0].text2 || '') === (ex.texts[1] || ''), `${tag}：参数方程的第二式也对`,
+        `${st.plots[0].text2} ≠ ${ex.texts[1]}`);
+      ok(app.compiled[0] && app.compiled[0].ok, `${tag}：公式编译通过`);
+      const fr = app.canvas && app.canvas.frame;
+      if (kind === 'surface') {
+        ok(!!fr && fr.empty !== true && fr.zHi > fr.zLo, `${tag}：画面上画出了东西`,
+          JSON.stringify(fr && { empty: fr.empty, zLo: fr.zLo, zHi: fr.zHi }));
+      } else {
+        ok(!!fr && !fr.barren, `${tag}：画面上画出了东西`, JSON.stringify(fr && fr.barren));
+      }
+      // ③ 参数初值跟着示例走：文案说三瓣玫瑰，画出来就该是三瓣
+      for (const [name, v] of Object.entries(ex.params || {})) {
+        const cfg = st.paramCfg[name];
+        ok(!!cfg, `${tag}：参数 ${name} 建了档`);
+        ok(cfg && Math.abs(cfg.v - v) < 1e-9, `${tag}：参数 ${name} 的初值是示例给的值`,
+          cfg ? `${cfg.v} ≠ ${v}` : '(缺参数)');
+        ok(cfg && cfg.min <= cfg.v && cfg.v <= cfg.max, `${tag}：参数 ${name} 的初值落在滑块区间内`,
+          cfg ? `v=${cfg.v} [${cfg.min},${cfg.max}]` : '');
+      }
+    }
+  }
+
+  // ④ 换坐标系：示例跟着换，且换出来的仍属于新坐标系的池子
+  {
+    app._esPicks.delete('polar');   // 让切坐标系这条路径自己抽一组新的
+    app.setKind('polar');
+    await sleep(250);
+    const txts = btnTexts();
+    ok(txts.length === 2, '切到极坐标后仍给出两个示例', JSON.stringify(txts));
+    for (const t of txts) {
+      const m = /^示例：(.+)$/.exec(t);
+      ok(m && labelOf('polar').has(m[1]), '切到极坐标后示例属于极坐标池子', t);
+    }
+    // 极坐标的示例也要能画出来
+    const picks = app._esPicks.get('polar') || [];
+    const ex = picks[0];
+    if (ex) {
+      win.document.querySelector('#empty-state [data-es-slot="0"]').click();
+      await sleep(300);
+      const fr = app.canvas && app.canvas.frame;
+      ok(!!fr && !fr.barren, '极坐标示例点得动且画得出点', ex.label);
+    }
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

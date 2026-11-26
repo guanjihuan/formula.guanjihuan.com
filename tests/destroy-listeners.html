@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>销毁应用后不留监听尾巴</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>App.destroy() 之后，界面上的监听必须全部拆掉</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+//   App.destroy() 的契约是「App 建立的全局监听与 RAF 由 App 统一拆除」，
+//   但侧栏折叠开关（src/ui/layout.js）的两个监听没人管：
+//     · 按钮上的 click
+//     · MediaQueryList('(max-width: 900px)') 上的 change
+//   装配函数 wireLayout() 当时也不返回任何拆卸函数 —— 事后没人能拆。
+//   后果：destroy() 之后点侧栏按钮仍然会折叠/展开侧栏（界面上已经死了，
+//   控件却还在动），MediaQueryList 上的监听还把整条闭包（连带 DOM 元素）挂着。
+//   还有：界面控件（参数滑块 / 视图范围 / 导出格式 / 预设卡片 / 顶栏按钮）上的
+//   监听也没人拆 —— App 已经销毁，拖滑块却还在改 state、还在往 localStorage 落盘，
+//   点「导出」还会弹出一个属于死应用的弹层。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+// 冷启动（首跑磁盘缓存未热、KaTeX 字体加载）偶发 >10s：100×100ms 会误报
+// 「应用加载」失败。放宽到 30s —— 只影响真挂死时的报错等待时长。
+for (let i = 0; i < 300; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const doc = win.document;
+  const st = app.state;
+  const btn = doc.getElementById('btn-sidebar');
+  const body = doc.body;
+  const collapsed = () => body.classList.contains('sidebar-collapsed');
+
+  // 先造一条带参数的公式：参数面板里得有滑块可拖
+  st.kind = 'cartesian';
+  st.plots = [{ id: 'p1', text: 'A*sin(x)', text2: '', visible: true }];
+  st.paramCfg = Object.create(null);
+  app.structuralChange(true);
+  // 滑块行出现偶发慢于 250ms（低配 CI / 冷启动）：轮询等到出现或 3s 超时，
+  // 拿不到再报失败 —— 250ms 固定等待是 1% 量级误报的来源之一
+  {
+    let item = null, cfg = null;
+    for (let i = 0; i < 60; i++) {
+      cfg = st.paramCfg.A;
+      item = [...doc.querySelectorAll('#param-items .param-item')].find((i2) => i2._name === 'A');
+      if (cfg && item) break;
+      await sleep(50);
+    }
+  }
+  await sleep(100);
+
+  const itemOf = (name) => [...doc.querySelectorAll('#param-items .param-item')]
+    .find((i) => i._name === name);
+  const cfg = st.paramCfg.A;
+  const item = itemOf('A');
+  ok(!!cfg && !!item, '准备出一个参数 A 的滑块', `cfg=${!!cfg} item=${!!item}`);
+
+  ok(!!btn, '找得到侧栏按钮');
+  if (btn) {
+    // 先确认按钮本身是好的：点一下折叠、再点一下展开
+    btn.click();
+    await sleep(60);
+    ok(collapsed(), '① 点按钮能折叠侧栏', `collapsed=${collapsed()}`);
+    btn.click();
+    await sleep(60);
+    ok(!collapsed(), '① 再点能展开侧栏', `collapsed=${collapsed()}`);
+  }
+
+  // 销毁之前先证明这些控件确实是「活的」：不然下面的断言可能只是因为
+  // 控件根本没建立而恒真（vacuous）
+  if (cfg && item) {
+    const vBefore = cfg.v;
+    item._slider.value = String(cfg.min + cfg.step * 3);
+    item._slider.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(120);
+    ok(cfg.v !== vBefore, '销毁前拖滑块能改参数值', `${vBefore} → ${cfg.v}`);
+    const xIn = doc.getElementById('v-xmin');
+    const xMinBefore = st.view2d.xMin;
+    xIn.value = String(xMinBefore + 1);
+    xIn.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    ok(st.view2d.xMin !== xMinBefore, '销毁前改视图范围能改状态', `xMin=${st.view2d.xMin}`);
+  }
+
+  // 公式栏与符号键盘：销毁前先证明它们是「活的」，
+  // 否则下面 ⑪⑫⑬ 的断言可能只是因为控件根本没建立而恒真（vacuous）
+  const ta = doc.querySelector('#plot-list textarea.f-input');
+  const eye = doc.querySelector('#plot-list .plot-item .vis');
+  const kpBtn = doc.querySelector('#keypad button.kp');
+  let eyeLive = false;
+  if (eye && st.plots[0]) {
+    const v0 = st.plots[0].visible;
+    eye.click();
+    await sleep(80);
+    eyeLive = st.plots[0].visible !== v0;
+    eye.click();               // 复原
+    await sleep(80);
+  }
+  ok(eyeLive, '销毁前点「显隐」能改曲线的可见性');
+  let kpLive = false;
+  if (kpBtn && ta) {
+    ta.focus();
+    const v0 = ta.value;
+    kpBtn.click();
+    await sleep(120);
+    kpLive = ta.value !== v0;
+    ta.value = v0;             // 复原
+    ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(120);
+  }
+  ok(kpLive, '销毁前点符号键盘能往公式框里插入符号');
+
+  // 导出弹层：打开一次把表单控件建出来（宽度/帧率/时长），
+  // 再关上 —— 控件留在 DOM 里，销毁后才能验证「改宽度不再更新尺寸说明」
+  const expBtn2 = doc.getElementById('btn-export');
+  const modal2 = doc.getElementById('modal-export');
+  if (expBtn2 && modal2) { expBtn2.click(); await sleep(250); }
+  const widthSel = doc.getElementById('ex-width');
+  const sizeNote = doc.getElementById('ex-size');
+  const note0 = sizeNote ? sizeNote.textContent : '';
+  if (modal2) { modal2.hidden = true; await sleep(50); }
+
+  // 销毁应用
+  app.destroy();
+  await sleep(120);
+
+  // 销毁之后再点：界面已经死了，按钮不该再有任何反应
+  if (btn) {
+    const before = collapsed();
+    btn.click();
+    await sleep(80);
+    ok(collapsed() === before, '② destroy() 之后点侧栏按钮不再折叠侧栏',
+      `${before} → ${collapsed()}`);
+  }
+
+  // ③ 参数滑块：不再改 state
+  if (cfg && item) {
+    const v0 = cfg.v;
+    item._slider.value = String(cfg.min + cfg.step * 7);
+    item._slider.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(120);
+    ok(cfg.v === v0, '③ destroy() 之后拖滑块不再改参数值', `${v0} → ${cfg.v}`);
+
+    // ④ 数值框：不再改 state
+    const v1 = cfg.v;
+    item._num.value = '0.125';
+    item._num.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    ok(cfg.v === v1, '④ destroy() 之后改数值框不再改参数值', `${v1} → ${cfg.v}`);
+
+    // ⑤ 「全部复位」：不再改 state
+    const v2 = cfg.v;
+    const reset = doc.getElementById('btn-param-reset');
+    if (reset) { reset.click(); await sleep(120); }
+    ok(cfg.v === v2, '⑤ destroy() 之后「全部复位」不再改参数值', `${v2} → ${cfg.v}`);
+
+    // ⑥ 筛选框：不再筛选（面板不该再动）
+    const filt = doc.getElementById('param-filter');
+    const panel = app.params;
+    const f0 = panel && panel.filter;
+    const hidden0 = item.hidden;
+    if (filt) {
+      filt.value = 'A';
+      filt.dispatchEvent(new win.Event('input', { bubbles: true }));
+      await sleep(120);
+    }
+    ok(panel && panel.filter === f0 && item.hidden === hidden0,
+      '⑥ destroy() 之后筛选框不再筛选', `filter=${f0}→${panel && panel.filter}`);
+  }
+
+  // ⑦ 视图范围输入框：不再改 state
+  const xIn = doc.getElementById('v-xmin');
+  const xMin0 = st.view2d.xMin;
+  if (xIn) {
+    xIn.value = String(xMin0 + 3);
+    xIn.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+  }
+  ok(st.view2d.xMin === xMin0, '⑦ destroy() 之后改视图范围不再改状态',
+    `${xMin0} → ${st.view2d.xMin}`);
+
+  // ⑧ 导出弹层的格式切换：不再改格式
+  const dlg = app.exportDlg;
+  const fmt0 = dlg && dlg.fmt;
+  const gifBtn = doc.querySelector('#modal-export .export-tabs .seg[data-fmt="gif"]');
+  if (gifBtn) { gifBtn.click(); await sleep(120); }
+  ok(dlg && dlg.fmt === fmt0, '⑧ destroy() 之后点导出格式不再改格式',
+    `${fmt0} → ${dlg && dlg.fmt}`);
+
+  // ⑨ 顶栏「导出」：不再弹出弹层（死应用的弹层没人能关）
+  const expBtn = doc.getElementById('btn-export');
+  const modal = doc.getElementById('modal-export');
+  if (expBtn) { expBtn.click(); await sleep(120); }
+  ok(modal && modal.hidden === true, '⑨ destroy() 之后点「导出」不再弹弹层',
+    `hidden=${modal && modal.hidden}`);
+
+  // ⑩ 预设卡片：不再载入预设（别把用户的状态换成别人的）
+  const card = doc.querySelector('#preset-grid .preset-card');
+  const text0 = (st.plots[0] && st.plots[0].text) || '';
+  app._touched = false; // 跳过「确定要替换吗」的确认框
+  if (card) { card.click(); await sleep(150); }
+  const text1 = (st.plots[0] && st.plots[0].text) || '';
+  ok(text1 === text0, '⑩ destroy() 之后点预设卡片不再载入预设',
+    `${text0} → ${text1}`);
+
+  // ⑪ 公式栏的「显隐」：不再改 state
+  // （此前公式栏的监听从不解绑：销毁后点一下色块/眼睛/删除/复制，
+  //   照样改状态、照样往 localStorage 落盘，把用户死应用前的存档覆盖掉）
+  if (eye && st.plots[0]) {
+    const v0 = st.plots[0].visible;
+    eye.click();
+    await sleep(100);
+    ok(st.plots[0].visible === v0, '⑪ destroy() 之后点「显隐」不再改曲线可见性',
+      `${v0} → ${st.plots[0].visible}`);
+  }
+
+  // ⑫ 公式框里打字：不再改 state
+  if (ta && st.plots[0]) {
+    const t0 = st.plots[0].text;
+    ta.value = 'ZZZ';
+    ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(120);
+    ok(st.plots[0].text === t0, '⑫ destroy() 之后在公式框里打字不再改 state',
+      `${t0} → ${st.plots[0].text}`);
+  }
+
+  // ⑬ 符号键盘：不再往公式框里插符号
+  // （按的是销毁前拿到的那个按钮：拆卸后它已从 DOM 摘掉，
+  //   再 querySelector 会拿到 null，断言就成了恒真）
+  if (kpBtn && ta) {
+    const v0 = ta.value;
+    kpBtn.click();
+    await sleep(120);
+    ok(ta.value === v0, '⑬ destroy() 之后点符号键盘不再插入符号',
+      `${v0} → ${ta.value}`);
+  }
+
+  // ⑭ 导出弹层的表单控件：改宽度不再跑 updateSizeNote
+  // （宽度/帧率/时长这几个控件的监听此前既没登记也没拆除：
+  //   销毁后改一下宽度仍会去算一个已经脱离文档的 body）
+  if (widthSel && sizeNote) {
+    const opts = [...widthSel.options].map((o) => o.value);
+    const other = opts.find((v) => v !== widthSel.value);
+    if (other) {
+      widthSel.value = other;
+      widthSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await sleep(150);
+    }
+    ok(sizeNote.textContent === note0, '⑭ destroy() 之后改导出宽度不再更新尺寸说明',
+      `${note0.slice(0, 24)} → ${sizeNote.textContent.slice(0, 24)}`);
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

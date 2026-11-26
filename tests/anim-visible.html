@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>动画只作用在画面上看得见的曲线上</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>播放/导出：动画必须作用在「画面上看得见的曲线」用到的参数上</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷（play() 与导出面板的判据）：
+//   const usedAnim = ... c.animOn && this.params.used.has(n)
+// params.used = 「文档里出现过的参数」，含被隐藏的曲线、暂存的曲线。
+// 于是：
+//   ① 隐藏曲线的参数开着动画 → hasAnim 为真 → 播放不再挑参数，
+//      可见曲线其实没有任何参数在动 → 「时间轴在走、曲线不动」，毫无提示；
+//   ② 可见曲线没有参数时，自动挑中的是隐藏/暂存曲线的参数 → 同样纹丝不动；
+//   ③ 导出面板据此说「已勾选动画，导出会有动画」，而实际导出的是静止画面。
+// 现在：判据统一为「可见曲线用到的参数」（app.visibleParams()）。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 出错时也要写结果：不然驱动脚本只会看到「页面没跑完」，看不到真正的原因
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+const lastToast = () => {
+  const wrap = win.document.getElementById('toast-wrap');
+  if (!wrap || !wrap.children.length) return '';
+  return wrap.lastElementChild.textContent || '';
+};
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const st = app.state;
+  let seq = 0;
+  const setup = async (kind, plots) => {
+    app.pause();
+    st.kind = kind;
+    st.plots = plots.map((p) => ({
+      id: `probe-${seq++}`, text: p.text, text2: p.text2 || '', visible: p.visible !== false,
+    }));
+    st.parkedPlots = null;
+    st.parkedKind = null;
+    st.paramCfg = Object.create(null);
+    st.anim.playing = false;
+    app.structuralChange(true);
+    await sleep(120);
+  };
+
+  // ① 隐藏曲线的参数开着动画 → 播放必须改挑「看得见的」那个参数
+  await setup('cartesian', [
+    { text: 'A*sin(x)' },
+    { text: 'B*cos(x)', visible: false },
+  ]);
+  ok(!!st.paramCfg.A && !!st.paramCfg.B, '隐藏曲线的参数照样建了档', Object.keys(st.paramCfg).join(','));
+  st.paramCfg.B.animOn = true;                 // 用户之前给隐藏曲线开了动画
+  ok(st.paramCfg.A.animOn === false, '① 初始：可见曲线的参数没开动画', '');
+  app.play();
+  await sleep(80);
+  ok(st.paramCfg.A.animOn === true, '① 播放时自动改开可见曲线的参数', `A.animOn=${st.paramCfg.A.animOn}`);
+  ok(st.anim.playing === true, '① 播放真的开始了', `playing=${st.anim.playing}`);
+  ok(/自动开启参数/.test(lastToast()), '① 有明确的提示', lastToast());
+  app.pause();
+
+  // ② 可见曲线没有参数、隐藏曲线有 → 不该挑隐藏的参数来动，直接提示并拒绝播放
+  await setup('cartesian', [
+    { text: 'sin(x)' },
+    { text: 'B*cos(x)', visible: false },
+  ]);
+  st.paramCfg.B.animOn = true;
+  app.play();
+  await sleep(80);
+  ok(st.anim.playing === false, '② 画面上没参数可动时不进入播放', `playing=${st.anim.playing}`);
+  ok(/没有可动画的参数/.test(lastToast()), '② 说明了原因', lastToast());
+  ok(st.paramCfg.B.animOn === true, '② 没有动隐藏曲线的参数设置', `B.animOn=${st.paramCfg.B.animOn}`);
+  app.pause();
+
+  // ③ 暂存曲线（切坐标系收起）的参数同样不算「在用」
+  await setup('cartesian', [
+    { text: 'A*sin(x)' },
+    { text: 'B*cos(x)' },
+  ]);
+  app.setKind('parametric');
+  await sleep(200);
+  ok((st.parkedPlots || []).length === 1, '③ 切坐标系后曲线被暂存', `${(st.parkedPlots || []).length} 条`);
+  ok(!!st.paramCfg.B, '③ 暂存曲线的参数没被删掉（滑块值不丢）', Object.keys(st.paramCfg).join(','));
+  app.play();
+  await sleep(80);
+  ok(st.anim.playing === false, '③ 暂存曲线的参数不被拿来动画', `playing=${st.anim.playing}`);
+  ok(st.paramCfg.B.animOn === false,
+    '③ 没有自动开启暂存曲线的参数', `B=${st.paramCfg.B?.animOn}`);
+  ok(/没有可动画的参数/.test(lastToast()), '③ 说明了原因', lastToast());
+  app.pause();
+
+  // ④ 导出面板的提示：只有隐藏曲线开着动画时，要说清楚「导出是静止画面」
+  await setup('cartesian', [
+    { text: 'sin(x)' },
+    { text: 'B*cos(x)', visible: false },
+  ]);
+  st.paramCfg.B.animOn = true;
+  const dlg = app.exportDlg || win.__exportDlg;
+  if (dlg && typeof dlg.open === 'function') {
+    dlg.open();
+    await sleep(60);
+    // PNG 是静态格式，「导出是静止画面」这句提示只给 GIF/MP4
+    win.document.querySelector('#modal-export .seg[data-fmt="gif"]')?.click();
+    await sleep(120);
+    const body = dlg.body.textContent || '';
+    ok(/静止画面/.test(body), '④ 导出面板提示「导出是静止画面」', body.slice(0, 120));
+    win.document.querySelector('#modal-export [data-close]')?.click();
+  } else {
+    ok(false, '④ 能拿到导出对话框', String(dlg));
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

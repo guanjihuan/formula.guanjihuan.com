@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预设全量冒烟自检</title>
+<style>body{font:13px/1.6 system-ui,sans-serif;margin:16px}#app{width:1200px;height:700px;border:1px solid #ccc}pre{background:#f6f6f6;padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<h1>预设全量冒烟自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+import { PRESETS } from '../src/app/state.js';
+
+const out = document.getElementById('out');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const lines = [];
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 150; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+if (!app) { out.textContent = 'RESULT: FAIL\n应用没起来'; }
+
+else {
+  const errs = [];
+  win.addEventListener('error', (e) => errs.push('window.error: ' + e.message));
+  const origErr = console.error;
+  console.error = (...a) => { errs.push('console.error: ' + a.map(String).join(' ')); origErr.apply(console, a); };
+
+  let bad = 0;
+  for (const p of PRESETS) {
+    const before = errs.length;
+    try {
+      app.applyPreset(p);
+      app.render && app.render();
+    } catch (e) {
+      errs.push(`${p.id}: 抛异常 ${e && e.message}`);
+    }
+    await sleep(30);
+    if (errs.length > before) { bad++; lines.push(`✗ ${p.id} (${p.name || ''}) → ${errs.slice(before).join(' | ')}`); }
+  }
+  console.error = origErr;
+  lines.unshift(`预设总数 ${PRESETS.length}，报错 ${bad} 条`);
+  lines.push(bad ? 'RESULT: FAIL' : 'RESULT: PASS');
+  out.textContent = lines.join('\n');
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>撤销/重做链的浏览器自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>撤销 / 重做链 自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 在真应用（iframe）里验证：撤销之后「还没跑到的重编译」不该把重做链作废。
+//
+// 成因（曾经的真实缺陷）：
+//   用户改公式 → 260ms 重编译还在排队 → 这时按 Ctrl+Z 撤销 → 撤销把状态还原了，
+//   但那个排队的重编译随后才跑，它按还原后的公式再 clearViewBase 一次，
+//   还原出来的状态被改写 → 现状与历史基线对不上 → 下一次提交被当成
+//   「用户的新编辑」→ 重做链被清空 → Ctrl+Y 变成「没有可重做的操作」。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const history = app.history || app._history;
+  const ta = () => win.document.querySelector('.plot-item .f-input');
+  const type = (t) => {
+    const e = ta();
+    e.value = t;
+    e.dispatchEvent(new win.Event('input', { bubbles: true }));
+  };
+  const key = (k) => win.dispatchEvent(new win.KeyboardEvent('keydown', {
+    key: k, ctrlKey: true, bubbles: true, cancelable: true,
+  }));
+  const text = () => app.state.plots[0].text;
+
+  const T0 = text();
+
+  // 场景 A：改完公式等重编译落地，再撤销 → 重做（一直能用的那条路）
+  type('sin(3x)');
+  await sleep(500);
+  key('z');
+  await sleep(300);
+  ok(text() === T0, 'A 撤销回到原公式', text());
+  key('y');
+  await sleep(300);
+  ok(text() === 'sin(3x)', 'A 重做回到新公式', text());
+
+  // 场景 B：改完公式（重编译还挂在 260ms 的去抖窗口里）就撤销，
+  //         等所有挂起的东西都落地之后再重做
+  key('z');                       // 先回到 T0
+  await sleep(300);
+  type('cos(5x)');
+  await sleep(40);                // 刻意早于 260ms：重编译还挂着
+  key('z');
+  await sleep(400);
+  ok(text() === T0, 'B 撤销（重编译还没跑）回到原公式', text());
+  await sleep(900);               // 让挂起的重编译与 700ms 提交窗口都过去
+  ok(history.canRedo, 'B 撤销后重做链仍然可用', `canRedo=${history.canRedo}`);
+  key('y');
+  await sleep(300);
+  ok(text() === 'cos(5x)', 'B 重做回到新公式', text());
+  ok(!history.canRedo, 'B 重做后重做链清空', `canRedo=${history.canRedo}`);
+
+  // 场景 C：重做链用完之后再撤销，仍然能撤回去
+  key('z');
+  await sleep(300);
+  ok(text() === T0, 'C 再撤销回到原公式', text());
+
+  // 场景 D：撤销之后 700ms 内立刻按 Ctrl+Y —— 重做必须还能用
+  //   撤销会触发界面重建 → 自动落盘标记（700ms 去抖窗口）→ 窗口里有一笔
+  //   「待提交」的改动。若重做走 commit()（它会清空重做链），这一笔就把
+  //   重做链清了：用户按一次 Ctrl+Y，整条链永久消失。
+  type('sin(4x)');
+  await sleep(500);
+  key('z');
+  await sleep(100);               // 刻意早于 700ms：撤销留下的落盘标记还在
+  key('y');
+  await sleep(300);
+  ok(text() === 'sin(4x)', 'D 撤销后 700ms 内按 Ctrl+Y 仍能重做', text());
+  ok(!history.canRedo, 'D 重做后重做链清空（且不是被提前清掉的）', `canRedo=${history.canRedo}`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

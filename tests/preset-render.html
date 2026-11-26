@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预设画廊：逐个载入都要真的画出东西</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>预设画廊：119 个预设逐个载入 —— 错误条不亮 + 画布上有曲线 + 卡片公式排版无误</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 静态审计（tests/preset-audit.mjs）看的是「公式与窗口对不对」，
+// 这一组看的是「真浏览器里点下去会看到什么」：
+//   ① 错误条不能亮（公式编译失败 / 采样点全非有限值）
+//   ② 画布上必须有彩色像素（曲线真的画出来了，不是一张空网格）
+//   ③ 卡片上的 KaTeX 不能报错（\operatorname{atan2} 这类写法最容易翻车）
+//   ④ 画廊的分组顺序 = 常见度顺序（常用的排前面）
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const { PRESETS } = await import('../src/app/state.js');
+  const { PRESET_CATS } = await import('../src/app/preset-cats.js');
+  const doc = win.document;
+  const canvas = doc.querySelector('canvas');
+  ok(!!canvas, '画布存在');
+  const ctx = canvas.getContext('2d');
+  const strip = doc.getElementById('error-strip');
+  const status = doc.getElementById('plot-status');
+
+  // ① 画廊分组顺序
+  doc.querySelector('.side-tab[data-tab="presets"]').click();
+  await sleep(300);
+  const titles = [...doc.querySelectorAll('#preset-grid .preset-card .pc-title')].map((e) => e.textContent.trim());
+  ok(titles.length === PRESETS.length, '画廊卡片数与 PRESETS 一致', `${titles.length}/${PRESETS.length}`);
+  // 画廊的组内次序 = 编排表（src/app/preset-cats.js）里每类的 hot 清单。
+  // 期望值从那份清单推导，不再在这里抄一份标题 —— 抄的那份会随编排表
+  // 改动而失效（断言的是「画廊与编排表一致」，不是「画廊与某个快照一致」）
+  const titleOf = new Map(PRESETS.map((p) => [p.id, p.title]));
+  for (const c of PRESET_CATS) {
+    if (c.id === 'all') continue;
+    const hot = c.hot || [];
+    if (!hot.length) continue;
+    const first = titleOf.get(hot[0]);
+    if (!first) continue;   // hot 里的 id 不存在：preset-audit.mjs 负责报
+    // 按 data-cat 找该分类的**第一张卡片**：画廊按 PRESET_CATS 的分组顺序渲染，
+    // 卡片在组内的先后 = PRESETS 数组里的先后 —— 拿数组下标去对画廊下标会错位
+    const card = doc.querySelector(`#preset-grid .preset-card[data-cat="${c.id}"]`);
+    const got = card ? (card.querySelector('.pc-title')?.textContent || '').trim() : '(没有这一类)';
+    ok(got === first, `分类「${c.id}」的常用例子排在最前（${first}）`, `实际「${got}」`);
+  }
+  // ② 卡片公式的 KaTeX 没有报错
+  const texErrs = [...doc.querySelectorAll('#preset-grid .preset-card .pc-tex')]
+    .filter((el) => el.querySelector('.katex-error') || /ParseError|Undefined control/i.test(el.textContent));
+  ok(texErrs.length === 0, '卡片公式全部排版成功', texErrs.length ? texErrs[0].textContent.slice(0, 60) : '');
+
+  // ③ 逐个载入：错误条 / 画布 / 状态文案
+  const coloredPixels = () => {
+    if (!ctx || !canvas.width || !canvas.height) return 0;
+    const w = Math.min(canvas.width, 900), h = Math.min(canvas.height, 600);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      if (Math.abs(r - g) > 18 || Math.abs(g - b) > 18 || Math.abs(r - b) > 18) n++;
+    }
+    return n;
+  };
+  for (const p of PRESETS) {
+    app.applyPreset(p);
+    await sleep(70);
+    const errText = strip && !strip.hidden ? (strip.textContent || '') : '';
+    const drawn = coloredPixels();
+    const st = status ? (status.textContent || '') : '';
+    ok(!errText, `预设「${p.title}」无编译错误`, errText);
+    ok(drawn > 30, `预设「${p.title}」画面上有曲线`, `彩色像素 ${drawn}`);
+    ok(!/无法绘制|画不出来|为空/.test(st), `预设「${p.title}」状态文案正常`, st);
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

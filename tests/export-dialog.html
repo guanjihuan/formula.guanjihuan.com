@@ -1,0 +1,94 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>导出面板自检</title></head>
+<body style="margin:0"><pre id="out">running…</pre>
+<iframe id="fr" src="/index.html" style="width:1200px;height:800px;border:0"></iframe>
+<script type="module">
+const out = document.getElementById('out');
+const lines = [];
+const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
+let failed = 0;
+const check = (cond, name, extra = '') => {
+  if (!cond) failed++;
+  log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? '  — ' + extra : ''}`);
+};
+const fr = document.getElementById('fr');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+try {
+  await new Promise((res) => {
+    if (fr.contentWindow && fr.contentWindow.__app) return res();
+    fr.addEventListener('load', res, { once: true });
+    setTimeout(res, 15000);
+  });
+  const w = fr.contentWindow;
+  const d = w.document;
+  for (let i = 0; i < 50 && !w.__app; i++) await sleep(100);
+  const app = w.__app;
+  check(!!app, '应用起来了');
+
+  // 打开导出面板
+  app.exportDlg.open();
+  await sleep(200);
+  const body = d.getElementById('export-body');
+  const note = body.querySelector('.ex-size');
+  check(!!note, '面板里有尺寸说明');
+  check(/将导出 \d+×\d+ 像素/.test(note.textContent), '尺寸说明写了实际像素', note.textContent);
+  check(note.getAttribute('role') === 'status', '尺寸说明是 live region', note.getAttribute('role') || '(无)');
+  check(body.querySelector('#ex-width').getAttribute('aria-describedby') === 'ex-size',
+    '宽度控件指向尺寸说明');
+
+  // 切到 GIF：提示里应写出实际播放时长与体积
+  const gifBtn = [...d.querySelectorAll('#modal-export .seg')].find((b) => b.dataset.fmt === 'gif');
+  gifBtn.click();
+  await sleep(150);
+  const note2 = body.querySelector('.ex-size');
+  check(/预计 GIF 约/.test(note2.textContent), 'GIF 说明写了预计体积', note2.textContent);
+  check(/实际播放 [\d.]+ 秒/.test(note2.textContent), 'GIF 说明写了实际播放时长', note2.textContent);
+
+  // 隐藏一条曲线 → 面板要说明
+  app.state.plots.push({ id: 'h1', text: 'cos(x)', text2: '', visible: false });
+  app.exportDlg.renderBody();
+  await sleep(50);
+  check(/条曲线被隐藏/.test(body.textContent), '面板说明被隐藏的曲线不进产物');
+
+  // 动画周期不是 6 秒时，提示里的周期要跟着变
+  app.state.anim.duration = 7;
+  app.exportDlg.renderBody();
+  await sleep(50);
+  check(/动画周期 7 秒/.test(body.textContent), '提示里的动画周期跟着实际值走',
+    (/动画周期 [\d.]+ 秒/.exec(body.textContent) || [''])[0]);
+
+  // 真跑一次 PNG 导出（截产物，不落盘）
+  const pngBtn = [...d.querySelectorAll('#modal-export .seg')].find((b) => b.dataset.fmt === 'png');
+  pngBtn.click();
+  await sleep(100);
+  let blob = null;
+  const oc = w.URL.createObjectURL.bind(w.URL);
+  w.URL.createObjectURL = (b) => { blob = b; return oc(b); };
+  const oclick = w.HTMLAnchorElement.prototype.click;
+  w.HTMLAnchorElement.prototype.click = function () {};
+  let err = '';
+  try {
+    await app.exportDlg.run_();
+  } catch (e) {
+    err = String((e && e.message) || e);
+  }
+  w.URL.createObjectURL = oc;
+  w.HTMLAnchorElement.prototype.click = oclick;
+  check(!err, '导出面板跑通一次 PNG 导出', err);
+  check(!!blob && blob.size > 1000, 'PNG 产物非空', blob ? String(blob.size) : '无产物');
+  check(!app._inExport, '导出结束后应用侧的锁已解开', String(app._inExport));
+  check(d.getElementById('btn-do-export').disabled === false, '导出结束后按钮恢复可用');
+
+  // 导出中焦点不能跑到弹层外（Tab 陷阱的前提）
+  app.exportDlg.open();
+  await sleep(150);
+  d.getElementById('btn-do-export').focus();
+  const inModalBefore = d.getElementById('modal-export').contains(d.activeElement);
+  check(inModalBefore, '点「开始导出」前焦点在弹层内');
+} catch (e) {
+  failed++;
+  log('FAIL  运行出错: ' + (e && e.stack || e));
+}
+log(`RESULT: ${failed ? 'FAIL' : 'PASS'}（${failed} 项失败）`);
+</script>
+</body></html>

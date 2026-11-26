@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>破坏性操作的确认措辞与撤销的自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>破坏性操作的确认措辞 / 撤销 自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 应用里已经有撤销栈（src/app/history.js），但两个破坏性操作的确认框一直写着
+// 「不可撤销」—— 那是一句谎话：用户据此不敢清空、不敢换预设。
+// src/ui/panels.js 里写明的契约就是「这句话该兑现成『可以撤销』」。
+//
+// 这里验证两件事：
+//   ① 两个确认框都不再声称「不可撤销」，并且都告诉用户可以 Ctrl+Z 撤销；
+//   ② 「清空全部」之后 Ctrl+Z 真的能把曲线恢复回来（措辞得跟事实相符）。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  // 确认框是应用内的 confirmDialog（dom.js，#modal-confirm），不再是原生
+  // window.confirm（headless 下会挂住整页）：等弹层出现 → 收集弹层文案 →
+  // 点「确定/载入」那颗确认键（primary 按钮即主动作）。文案断言从真实 DOM
+  // 里取，比 stub 一个函数更贴近用户看到的。收集与应答都走同一轮轮询，
+  // 不另挂 MutationObserver（append 与 hidden 移除分两帧，observer 回调里
+  // 读到的时序不可靠）。
+  const asked = [];
+  const confirmBtn = () => {
+    const m = win.document.getElementById('modal-confirm');
+    if (!m || m.hidden) return null;
+    return m.querySelector('.modal-card .btn.primary');
+  };
+  const answerConfirm = async () => {
+    for (let i = 0; i < 50; i++) {
+      const b = confirmBtn();
+      if (b) {
+        asked.push(win.document.getElementById('modal-confirm').textContent);
+        b.click();
+        return true;
+      }
+      await sleep(100);
+    }
+    return false;
+  };
+
+  const ta = () => win.document.querySelector('.plot-item .f-input');
+  const type = (t) => {
+    const e = ta();
+    e.value = t;
+    e.dispatchEvent(new win.Event('input', { bubbles: true }));
+  };
+  const text = () => app.state.plots[0].text;
+  const history = app.history || app._history;
+
+  // 先弄出一条曲线（也让 app._touched 为真，载入预设时才会弹确认）
+  // 等够 700ms 的提交去抖窗口：打字要先落账，清空才是「另一步」
+  type('sin(3x)');
+  await sleep(1200);
+
+  // ---------- ①「清空全部」 ----------
+  const p1 = win.document.getElementById('btn-clear-all').click();
+  await answerConfirm();
+  if (p1 && typeof p1.then === 'function') await p1.catch(() => {});
+  await sleep(1200);
+  const msgClear = asked.find((m) => m.includes('清空')) || '';
+  ok(!!msgClear, '清空全部会先确认（应用内弹层 #modal-confirm）', `asked=${JSON.stringify(asked)}`);
+  ok(!msgClear.includes('不可撤销'), '清空的确认框不再声称「不可撤销」', msgClear);
+  ok(msgClear.includes('Ctrl+Z'), '清空的确认框告诉用户可以 Ctrl+Z 撤销', msgClear);
+  ok(text().trim() === '', '清空确实清掉了曲线文本', text());
+
+  // ---------- ② 清空之后能撤销回来（措辞得跟事实相符） ----------
+  if (history && history.canUndo) {
+    history.undo();
+    await sleep(400);
+    ok(text().trim() === 'sin(3x)', 'Ctrl+Z 能把清空掉的曲线恢复回来', text());
+  } else {
+    ok(false, '清空之后撤销栈里还有东西可撤', `canUndo=${history && history.canUndo}`);
+  }
+
+  // ---------- ③「载入预设」 ----------
+  asked.length = 0;
+  win.document.querySelector('.side-tab[data-tab="presets"]').click();
+  await sleep(400);
+  const card = win.document.querySelector('#preset-grid .preset-card');
+  ok(!!card, '预设卡片渲染出来了');
+  if (card) {
+    const p2 = card.click();
+    await answerConfirm();
+    if (p2 && typeof p2.then === 'function') await p2.catch(() => {});
+    await sleep(600);
+    const msgPreset = asked.find((m) => m.includes('预设')) || '';
+    ok(!!msgPreset, '载入预设会先确认', `asked=${JSON.stringify(asked)}`);
+    ok(!msgPreset.includes('不可撤销'), '载入预设的确认框不再声称「不可撤销」', msgPreset);
+    ok(msgPreset.includes('Ctrl+Z'), '载入预设的确认框告诉用户可以 Ctrl+Z 撤销', msgPreset);
+
+    // 措辞说能撤销，就得真能撤销：载入预设之后 Ctrl+Z 回到载入前的公式
+    await sleep(1200);            // 等提交去抖落账
+    const before = text();
+    ok(before.trim() !== 'sin(3x)', '载入预设确实换了公式', before);
+    if (history && history.canUndo) {
+      history.undo();
+      await sleep(600);
+      ok(text().trim() === 'sin(3x)', 'Ctrl+Z 能撤销载入预设，回到载入前的公式', text());
+    } else {
+      ok(false, '载入预设之后撤销栈里还有东西可撤', `canUndo=${history && history.canUndo}`);
+    }
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

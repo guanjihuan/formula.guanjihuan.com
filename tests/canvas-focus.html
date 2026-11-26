@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>画布键盘焦点的自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>画布键盘焦点 自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 画布自己有一整套键盘操作（Shift+方向 平移、+/- 缩放、0 重置），但
+// PlotCanvas._down 里的 preventDefault 会取消浏览器「按下即聚焦」的默认
+// 行为：鼠标点过画布之后焦点仍留在 body，那套键盘操作只有用 Tab 切过去
+// 才能用；Shift+方向键反而落到全局快捷键上，把动画进度挪了 5%。
+//
+// 这里验证三件事：
+//   ① 在画布上按下指针 → 画布拿到键盘焦点；
+//   ② 焦点在画布时，Shift+方向键平移视图，且不动动画进度；
+//   ③ 焦点在画布时，普通方向键仍然走全局快捷键（动画进度 ±5%）。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  // 焦点要落在 iframe 里的文档上：先把焦点交给 iframe
+  try { win.focus(); } catch { /* 忽略 */ }
+  frame.focus();
+  await sleep(150);
+
+  const el = app.canvas.main;
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+
+  // ① 合成一次 pointerdown（修复里显式调用 focus()，合成事件同样生效）
+  el.dispatchEvent(new win.PointerEvent('pointerdown', {
+    pointerId: 11, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1,
+    clientX: cx, clientY: cy, bubbles: true, cancelable: true,
+  }));
+  await sleep(50);
+  ok(win.document.activeElement === el, '在画布上按下指针后画布拿到键盘焦点',
+    `activeElement=${win.document.activeElement && win.document.activeElement.className || win.document.activeElement && win.document.activeElement.tagName}`);
+  win.dispatchEvent(new win.PointerEvent('pointerup', {
+    pointerId: 11, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 0,
+    clientX: cx, clientY: cy, bubbles: true, cancelable: true,
+  }));
+  await sleep(50);
+
+  // 键盘事件要发给「当前焦点所在的那个元素」——真实按键就是这样走的：
+  // 焦点不在画布上时，画布自己的键盘处理根本不会被触发（这正是本条要锁的）
+  const key = (k, opts = {}) => {
+    const target = win.document.activeElement || win.document.body;
+    target.dispatchEvent(new win.KeyboardEvent('keydown', {
+      key: k, code: opts.code || k, shiftKey: !!opts.shift, bubbles: true, cancelable: true,
+    }));
+  };
+
+  // ② Shift+方向键：平移视图，动画进度不动
+  app.state.anim.progress = 0.5;
+  const x0 = app.state.view2d.xMin;
+  key('ArrowLeft', { code: 'ArrowLeft', shift: true });
+  await sleep(60);
+  ok(app.state.view2d.xMin !== x0, 'Shift+方向键平移视图', `xMin ${x0} → ${app.state.view2d.xMin}`);
+  ok(app.state.anim.progress === 0.5, 'Shift+方向键不被全局快捷键抢走（动画进度不动）',
+    `progress=${app.state.anim.progress}`);
+
+  // ③ 普通方向键：仍然走全局快捷键（动画进度 -5%）
+  key('ArrowLeft', { code: 'ArrowLeft' });
+  await sleep(60);
+  ok(Math.abs(app.state.anim.progress - 0.45) < 1e-9, '普通方向键仍然调整动画进度（±5%）',
+    `progress=${app.state.anim.progress}`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? '✓' : '✗'} ${r.name}${r.extra ? ' — ' + r.extra : ''}`);
+lines.push('', `RESULT: ${bad.length ? `FAIL（${bad.length} 项失败）` : 'PASS'}`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

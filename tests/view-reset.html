@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>视图重置与撤销快捷键的浏览器自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>视图重置 / 撤销快捷键 自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 在真应用（iframe）里验证四件事：
+//   ① 「重置视图」不该把用户手动关掉的「自动适配 y」悄悄打开
+//   ② 极坐标/参数方程的 t 起点/终点也属于「显示范围」，重置时要复位
+//   ③ 3D 重置视图要清拖影层（相机一动，旧朝向的残影就错位悬挂）
+//   ④ 弹层打开时 Ctrl+Z 不该在背后改公式；关闭后又要能用
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  // ① 自动适配 y 不被重置视图打开
+  app.state.view2d.autoY = false;
+  app.resetView();
+  ok(app.state.view2d.autoY === false, '重置视图保留「自动适配 y」的关闭状态', String(app.state.view2d.autoY));
+
+  // ② t 起点/终点复位
+  app.setKind('parametric');
+  await sleep(300);
+  app.state.view2d.tMin = 1.5;
+  app.state.view2d.tMax = 2.5;
+  app.resetView();
+  ok(app.state.view2d.tMin === 0 && Math.abs(app.state.view2d.tMax - Math.PI * 2) < 1e-9,
+    '参数方程的 t 起点/终点随「重置视图」复位', `${app.state.view2d.tMin}~${app.state.view2d.tMax}`);
+
+  // ③ 3D 重置视图清拖影
+  app.setKind('surface');
+  await sleep(300);
+  let cleared = 0;
+  const orig = app.canvas.clearTrail.bind(app.canvas);
+  app.canvas.clearTrail = () => { cleared++; orig(); };
+  app.resetView();
+  app.canvas.clearTrail = orig;
+  ok(cleared > 0, '3D 重置视图清掉拖影层', `clearTrail×${cleared}`);
+  app.setKind('cartesian');
+  await sleep(300);
+
+  // ⑤ 3D 的显示范围（x/y 采样域 + z 窗口）也要随「重置视图」复位：
+  //    此前只复位相机，用户缩小过采样域之后画面还是裁掉的那一块
+  app.setKind('surface');
+  await sleep(300);
+  app.state.view3d.xMin = -1; app.state.view3d.xMax = 1;
+  app.state.view3d.yMin = -0.5; app.state.view3d.yMax = 0.5;
+  app.state.view3d.zMin = -3; app.state.view3d.zMax = 3;
+  app.resetView();
+  ok(app.state.view3d.xMin === -3 && app.state.view3d.xMax === 3
+    && app.state.view3d.yMin === -3 && app.state.view3d.yMax === 3,
+    '3D 的 x/y 显示范围随「重置视图」复位',
+    `x ${app.state.view3d.xMin}~${app.state.view3d.xMax} / y ${app.state.view3d.yMin}~${app.state.view3d.yMax}`);
+  ok(app.state.view3d.zMin === null && app.state.view3d.zMax === null,
+    '3D 的 z 窗口复位成自适应（不是上一张曲面的数据范围）',
+    `${app.state.view3d.zMin}~${app.state.view3d.zMax}`);
+  app.setKind('cartesian');
+  await sleep(300);
+
+  // ⑥ 「重置视图」的还原目标是当前这条公式自带的窗口（预设按公式尺度挑过范围）：
+  //    一律复位到通用出厂值会把曲线缩成中间一小团
+  app.applyPreset({
+    id: 'vr-test', title: '视图重置自检用', kind: 'cartesian',
+    texts: ['A \\sin(x)'], params: {}, view: { xMin: -2, xMax: 8, yMin: -3, yMax: 3 },
+  });
+  await sleep(400);
+  app.state.view2d.xMin = 0; app.state.view2d.xMax = 1;
+  app.resetView();
+  ok(app.state.view2d.xMin === -2 && app.state.view2d.xMax === 8,
+    '「重置视图」回到公式/预设自带的窗口',
+    `x ${app.state.view2d.xMin}~${app.state.view2d.xMax}`);
+  // 公式一改，还原目标就作废（否则新公式被旧窗口裁掉）
+  const ta2 = win.document.querySelector('.plot-item .f-input');
+  ta2.value = 'B \\sin(x)';
+  ta2.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(900);
+  app.state.view2d.xMin = 0; app.state.view2d.xMax = 1;
+  app.resetView();
+  ok(app.state.view2d.xMin === -10 && app.state.view2d.xMax === 10,
+    '公式一改，「重置视图」回到出厂默认而不是旧窗口',
+    `x ${app.state.view2d.xMin}~${app.state.view2d.xMax}`);
+
+  // ④ 弹层打开时 Ctrl+Z 不改公式，关闭后又能用
+  const ta = win.document.querySelector('.plot-item .f-input');
+  ta.value = 'sin(x)+1';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(900);                       // 等历史提交（700ms 去抖）
+  const before = app.state.plots[0].text;
+  win.document.getElementById('btn-help').click();
+  await sleep(200);
+  win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+  await sleep(200);
+  ok(app.state.plots[0].text === before, '弹层打开时 Ctrl+Z 不改公式', app.state.plots[0].text);
+  win.document.querySelector('#modal-help .modal-close, #modal-help [data-close], #modal-help .modal-x')?.click();
+  await sleep(200);
+  win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+  await sleep(300);
+  ok(app.state.plots[0].text !== before, '弹层关闭后 Ctrl+Z 恢复生效', app.state.plots[0].text);
+
+  // ⑦ 载入预设时，挂着的公式重编译必须撤掉：
+  //    它到点后的第一件事是 clearViewBase(state)，会把预设刚写进去的
+  //    viewBase 抹成 null —— 「重置视图」于是退回通用出厂值 ±10，
+  //    预设按公式尺度挑好的窗口白挑了（撤销路径上早已做同样的取消）
+  const ta3 = win.document.querySelector('.plot-item .f-input');
+  ta3.value = 'sin(3x)';
+  ta3.dispatchEvent(new win.Event('input', { bubbles: true }));   // 挂起 260ms 的重编译
+  app.applyPreset({
+    id: 'vr-race', title: '预设竞态自检用', kind: 'cartesian',
+    texts: ['A \\sin(x)'], params: {}, view: { xMin: -5, xMax: 5, yMin: -3, yMax: 3 },
+  });
+  await sleep(700);                                                // 让挂起的重编译到点
+  ok(app.state.viewBase && !!app.state.viewBase.v2,
+    '载入预设后 viewBase 没被挂起的重编译抹掉', JSON.stringify(app.state.viewBase && app.state.viewBase.v2));
+  app.state.view2d.xMin = 0; app.state.view2d.xMax = 1;
+  app.resetView();
+  ok(app.state.view2d.xMin === -5 && app.state.view2d.xMax === 5,
+    '「重置视图」回到新预设的窗口（不是出厂 ±10，也不是被抹掉的 null）',
+    `x ${app.state.view2d.xMin}~${app.state.view2d.xMax}`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

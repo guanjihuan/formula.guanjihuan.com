@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>依赖提示条多条并存时不能互相盖住的浏览器自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>依赖提示条：KaTeX 缺失 + math.js 版本不符同时出现时，两条都要看得见</h1>
+<pre id="out">RUNNING</pre>
+<script>
+// 造出「两条提示同时出现」的环境：math.js 存在但版本是 14.x（版本不符），
+// KaTeX 缺失。bootstrap.js 会各弹一条非致命提示。
+window.math = { version: '14.0.0' };
+</script>
+<script type="module">
+// 曾经的缺陷：每条提示都是 position:fixed; bottom:0 —— 两条叠在同一处，
+// 后一条把前一条盖死，用户只读得到最后一条（「KaTeX 未加载」被永远遮住）。
+// 现在两条挂到同一个自底向上的容器里，纵向排开。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+await import('../src/lib/bootstrap.js');
+await new Promise((r) => setTimeout(r, 100));
+
+// 靠「底色」认提示条，而不是靠类名：这样旧实现（每条自己 fixed 在 bottom:0）
+// 与新实现（挂到容器里排开）都能被同一段代码测到，断言测的是「有没有互相盖住」
+// 这件事本身，而不是「用了哪种写法」。
+const bars = [...document.querySelectorAll('body *')].filter((e) => {
+  const st = getComputedStyle(e);
+  return st.backgroundColor === 'rgb(74, 58, 18)' && e.textContent.trim().length > 0;
+});
+ok(bars.length === 2, '两条提示都在页面上', `找到 ${bars.length} 条`);
+const texts = bars.map((b) => b.textContent || '');
+ok(texts.some((t) => t.includes('KaTeX 未加载')), 'KaTeX 缺失的提示存在', texts.join(' || '));
+ok(texts.some((t) => t.includes('math.js 14')), 'math.js 版本不符的提示存在', texts.join(' || '));
+
+if (bars.length >= 2) {
+  const rs = bars.map((b) => b.getBoundingClientRect());
+  let overlap = 0;
+  for (let i = 0; i < rs.length; i++) {
+    for (let j = i + 1; j < rs.length; j++) {
+      const a = rs[i], c = rs[j];
+      const ix = Math.min(a.right, c.right) - Math.max(a.left, c.left);
+      const iy = Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top);
+      if (ix > 1 && iy > 1) overlap++;
+    }
+  }
+  ok(overlap === 0, '两条提示不互相遮挡', `重叠 ${overlap} 处`);
+  const allVisible = rs.every((r) => r.width > 0 && r.height > 0);
+  ok(allVisible, '两条提示都占着实际位置（有宽高，不是 0 尺寸）', rs.map((r) => `${r.width.toFixed(0)}x${r.height.toFixed(0)}`).join(' '));
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

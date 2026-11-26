@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分享链接往返自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  iframe { width: 1000px; height: 560px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>分享链接：发送方的状态必须原样到达接收方</h1>
+<iframe id="a" src="../index.html"></iframe>
+<iframe id="b" src="about:blank"></iframe>
+<iframe id="c" src="about:blank"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 分享链接是本项目的门面功能：把「公式 + 参数 + 视图 + 样式 + 动画设置 + 还原目标」
+// 编码进 URL 的 #s= 载荷。任一字段在往返中丢失/被夹，接收方看到的就不是分享者
+// 看到的东西（这正是 §98 为「还原目标」补锁的原因）。
+// 这里做一次真实的端到端往返：发送方应用里摆好状态 → 取分享 URL →
+// 第二个 iframe 用该 URL 打开 → 逐字段比对两个应用的状态。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win, timeout = 15000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+const loadFrame = (el, src) => new Promise((res) => {
+  el.addEventListener('load', () => res(el.contentWindow), { once: true });
+  el.src = src;
+});
+
+// 把状态摊平成可比对的扁平结构
+function snapshot(app) {
+  const s = app.state;
+  const flat = {};
+  flat.kind = s.kind;
+  flat.theme = s.theme;
+  flat.plots = JSON.stringify(s.plots.map((p) => [p.text, p.text2, !!p.visible, p.colorIdx ?? null]));
+  flat.parked = JSON.stringify((s.parkedPlots || []).map((p) => [p.text, p.text2, !!p.visible]));
+  flat.parkedKind = s.parkedKind ?? null;
+  for (const [name, cfg] of Object.entries(s.paramCfg)) {
+    flat[`pc.${name}.v`] = cfg.v;
+    flat[`pc.${name}.min`] = cfg.min;
+    flat[`pc.${name}.max`] = cfg.max;
+    flat[`pc.${name}.step`] = cfg.step;
+    flat[`pc.${name}.animOn`] = !!cfg.animOn;
+    flat[`pc.${name}.phase`] = cfg.phase;
+  }
+  flat['anim.duration'] = s.anim.duration;
+  flat['anim.easing'] = s.anim.easing;
+  flat['anim.loop'] = s.anim.loop;
+  flat['anim.reverse'] = !!s.anim.reverse;
+  for (const k of ['xMin', 'xMax', 'yMin', 'yMax', 'tMin', 'tMax']) flat[`v2.${k}`] = s.view2d[k];
+  flat['v2.autoY'] = !!s.view2d.autoY;
+  for (const k of ['xMin', 'xMax', 'yMin', 'yMax', 'zMin', 'zMax', 'res', 'yaw', 'pitch', 'zoom', 'zRatio']) {
+    flat[`v3.${k}`] = s.view3d[k];
+  }
+  for (const k of ['shade', 'wire', 'colorZ', 'autorotate']) flat[`v3.${k}`] = !!s.view3d[k];
+  for (const k of ['lineWidth', 'trace', 'grid', 'minor', 'labels', 'legend', 'equalAspect']) {
+    flat[`st.${k}`] = typeof s.style[k] === 'number' ? s.style[k] : (typeof s.style[k] === 'boolean' ? s.style[k] : s.style[k]);
+  }
+  flat['vb.v2'] = JSON.stringify(s.viewBase?.v2 ?? null);
+  flat['vb.v3'] = JSON.stringify(s.viewBase?.v3 ?? null);
+  flat['vb.t'] = JSON.stringify(s.viewBase?.t ?? null);
+  return flat;
+}
+
+const frameA = document.getElementById('a');
+const frameB = document.getElementById('b');
+await new Promise((r) => { frameA.addEventListener('load', r, { once: true }); });
+const winA = frameA.contentWindow;
+const appA = await waitApp(winA);
+ok(!!appA, '发送方应用启动');
+
+if (appA) {
+  const s = appA.state;
+  // 先套一个预设（这样 viewBase 里有「还原目标」），再逐项改成一份"个性化"的状态
+  const { PRESETS, applyPreset, encodeShareUrl } = await import('../src/app/state.js');
+  applyPreset(s, PRESETS.find((p) => p.id === 'damped'));
+  s.kind = 'cartesian';
+  s.plots = [
+    { id: 'x1', text: 'A*sin(x)', text2: '', visible: true, colorIdx: 2 },
+    { id: 'x2', text: 'B*cos(2*x)', text2: '', visible: true },
+  ];
+  s.paramCfg = Object.create(null);
+  // 值必须落在滑块的步长网格上（min 为原点、步长 step）——§132 之后应用里
+  // 的值一律如此：不落在网格上，滑块显示的数与数值框显示的数就分家了。
+  // A: -2 + 33×0.1 = 1.3 ✓    B: -5 + 7×0.5 = -1.5 ✓
+  s.paramCfg.A = { v: 1.3, min: -2, max: 3, step: 0.1, animOn: true, phase: 0.25 };
+  s.paramCfg.B = { v: -1.5, min: -5, max: 5, step: 0.5, animOn: false, phase: 0 };
+  s.view2d.xMin = -6; s.view2d.xMax = 6; s.view2d.yMin = -3; s.view2d.yMax = 3;
+  s.view2d.tMin = 0; s.view2d.tMax = 6.283185307179586; s.view2d.autoY = false;
+  s.view3d.xMin = -2; s.view3d.xMax = 2; s.view3d.yMin = -2; s.view3d.yMax = 2;
+  s.view3d.zMin = 0; s.view3d.zMax = 2; s.view3d.res = 48; s.view3d.zoom = 1.4;
+  s.view3d.yaw = 0.35; s.view3d.pitch = 0.42; s.view3d.zRatio = 1.5;
+  s.view3d.shade = false; s.view3d.wire = true; s.view3d.colorZ = true; s.view3d.autorotate = true;
+  s.style.lineWidth = 2.5; s.style.trace = 'fade'; s.style.grid = false; s.style.minor = false;
+  s.style.labels = true; s.style.legend = true; s.style.equalAspect = false;
+  s.anim.duration = 8; s.anim.easing = 'sine'; s.anim.loop = 'pingpong'; s.anim.reverse = true;
+  s.parkedPlots = [{ id: 'p1', text: 'Q*exp(-x)', text2: '', visible: true }];
+  s.parkedKind = 'polar';
+  appA.recompile(true, false, { skipResults: true });
+  appA.plots.structuralChange();
+
+  const url = encodeShareUrl(s, appA._parkedPayload());
+  ok(typeof url === 'string' && url.includes('#s='), '生成了分享链接', url.slice(0, 60) + '…');
+  ok(url.length > 200, '分享链接带着完整载荷', `长度 ${url.length}`);
+
+  // 分享 URL 里的 origin/pathname 是「发送方所在页面」，本自检页不是应用页：
+  // 接收方要打开的是 ../index.html + 同一段 hash 载荷
+  const hash = url.slice(url.indexOf('#'));
+  const winB = await loadFrame(frameB, `../index.html${hash}`);
+  const appB = await waitApp(winB);
+  ok(!!appB, '接收方应用启动');
+  if (appB) {
+    const a = snapshot(appA);
+    const b = snapshot(appB);
+    const diffs = [];
+    for (const k of Object.keys(a)) {
+      const va = a[k], vb = b[k];
+      const same = typeof va === 'number' && typeof vb === 'number' ? Math.abs(va - vb) < 1e-9 : va === vb;
+      if (!same) diffs.push(`${k}: 发送方 ${JSON.stringify(va)} → 接收方 ${JSON.stringify(vb)}`);
+    }
+    for (const k of Object.keys(b)) if (!(k in a)) diffs.push(`接收方多出字段 ${k}`);
+    ok(diffs.length === 0, '分享链接逐字段往返一致', diffs.join('；'));
+  }
+
+  // 不在滑块网格上的值（只可能来自手改状态/旧存档）：收方拿到的是对齐后的值。
+  // 这是设计如此，不是丢数据：滑块的位置只能落在网格上，值若留在网格外，
+  // 滑块显示的数、数值框显示的数、真实取值就是三个数（§130/§132）。
+  {
+    s.paramCfg.A.v = 1.25;             // -2 + 32.5×0.1：故意不在网格上
+    const url2 = encodeShareUrl(s, appA._parkedPayload());
+    const hash2 = url2.slice(url2.indexOf('#'));
+    // 第三个 iframe：查询串不同才会真的重新加载（只换 hash 不会触发 load）
+    const frameC = document.getElementById('c');
+    const winB2 = await loadFrame(frameC, `../index.html?recv=2${hash2}`);
+    const appB2 = await waitApp(winB2);
+    ok(!!appB2, '接收方应用（第二次）启动');
+    if (appB2) {
+      const v2 = appB2.state.paramCfg?.A?.v;
+      ok(Math.abs(v2 - 1.3) < 1e-9, '不在网格上的值在接收方被对齐（1.25 → 1.3）', `v=${v2}`);
+    }
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

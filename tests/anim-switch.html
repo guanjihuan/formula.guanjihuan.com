@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>动画「形状突变」连续性的浏览器自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>换缓动 / 换循环 / 开倒放 / 改上下限：切换瞬间取值不得跳变</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 在真应用（iframe）里验证：形态突变时动画参数的取值在切换瞬间保持不变。
+// 曾经的缺陷：面板在这四种变化时都调用 setAnchor(cfg, 当前进度)，
+// 而 setAnchor 的语义是「原点处的取值 = 滑块值」→ 动画参数瞬间跳回滑块值。
+// 这里走的是真实控件（缓动下拉 / 循环下拉 / 倒放复选框 / 范围输入框），
+// 因此能同时盯住「模型算得对」与「界面确实接上了新的处理」。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  // 准备：公式 A*sin(x)，给 A 开动画，进度停在 0.37（不播放，值才稳定）
+  const ta = win.document.querySelector('#plot-list textarea.f-input');
+  ta.value = 'A*sin(x)';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  const item = [...win.document.querySelectorAll('#param-list .param-item')]
+    .find((el) => el.querySelector('.p-name')?.textContent.includes('A'));
+  const chk = item && item.querySelector('input[type=checkbox]');
+  if (chk && !chk.checked) {
+    chk.checked = true;
+    chk.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  await sleep(300);
+
+  const P = 0.37;
+  app.pause();   // 不播放：进度才不会自己往前走，取值才稳定
+  const at = (p) => { app.state.anim.progress = p; app.valuesChanged(); return app.values.A; };
+  const slope = () => (at(P + 1e-4) - at(P - 1e-4)) / 2e-4;
+  const v0 = at(P);
+  ok(Number.isFinite(v0), '动画参数取值可读', String(v0));
+  ok(app.state.paramCfg.A && app.state.paramCfg.A.animOn, 'A 已开启动画');
+
+  // ① 换缓动：取值不变，运动方向不变
+  {
+    const s0 = slope();
+    const before = at(P);
+    const sel = win.document.getElementById('anim-easing');
+    sel.value = sel.value === 'easeInOut' ? 'sine' : 'easeInOut';
+    sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    const after = app.values.A;
+    ok(Math.abs(after - before) < 1e-9, '换缓动：切换瞬间取值不变', `${before} → ${after}`);
+    ok(slope() * s0 > 0, '换缓动：取值的运动方向不变', `${s0} → ${slope()}`);
+  }
+
+  // ② 换循环模式：取值不变
+  {
+    const before = at(P);
+    const sel = win.document.getElementById('anim-loop');
+    sel.value = sel.value === 'loop' ? 'pingpong' : 'loop';
+    sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    const after = app.values.A;
+    ok(Math.abs(after - before) < 1e-9, '换循环模式：切换瞬间取值不变', `${before} → ${after}`);
+  }
+
+  // ③ 开倒放：取值不变，运动方向翻转
+  {
+    const s0 = slope();
+    const before = at(P);
+    const el = win.document.getElementById('anim-reverse');
+    el.checked = !el.checked;
+    el.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    const after = app.values.A;
+    ok(Math.abs(after - before) < 1e-9, '开倒放：切换瞬间取值不变', `${before} → ${after}`);
+    ok(slope() * s0 < 0, '开倒放：运动方向翻转', `${s0} → ${slope()}`);
+  }
+
+  // ④ 改上下限：取值不变（范围够大时能原样保住）
+  {
+    const before = at(P);
+    const nums = [...item.querySelectorAll('.p-adv input[type=number]')];
+    const maxIn = nums[1];
+    ok(!!maxIn, '范围输入框存在');
+    if (maxIn) {
+      const old = parseFloat(maxIn.value);
+      maxIn.value = String(old + 3);
+      maxIn.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await sleep(120);
+      const after = app.values.A;
+      ok(Math.abs(after - before) < 1e-9, '改上限：切换瞬间取值不变', `${before} → ${after}`);
+    }
+  }
+
+  // ⑤ 手动改值仍然生效：用户指定的值就是切换后的取值
+  {
+    const numIn = item.querySelector('.p-num');
+    numIn.value = '2';
+    numIn.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    ok(Math.abs(app.values.A - 2) < 1e-9, '手动改值：取值 = 用户指定的值', String(app.values.A));
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

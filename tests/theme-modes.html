@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>主题两档自检</title>
+<style> body { font: 13px system-ui, sans-serif; margin: 16px; } #app { width: 1200px; height: 700px; } pre { background:#f6f6f6; padding:10px; white-space:pre-wrap; }</style>
+</head>
+<body>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 主题两档自检：默认深色、按钮/快捷键在 dark ⇄ light 两档间循环、
+// 旧存档的 th:'auto' 清洗为默认深色、浅色落盘后刷新首帧即浅色。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+localStorage.removeItem('formula-animation-lab:state:v1'); // 全新启动
+localStorage.removeItem('formula-animate:state:v1');     // 旧 key 一并清掉，免得迁移逻辑被触发
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const doc = win.document;
+const errs = [];
+win.addEventListener('error', (e) => errs.push('error: ' + (e.message || e.error)));
+win.addEventListener('unhandledrejection', (e) => errs.push('rejection: ' + (e.reason && e.reason.message || e.reason)));
+win.confirm = () => true;
+win.alert = () => {};
+
+let app = null;
+for (let i = 0; i < 100 && !app; i++) { app = win.__app; if (!app) await sleep(100); }
+ok(!!app, '应用启动');
+const click = (el) => { if (!el) return false; el.click(); return true; };
+const key = (el, k, code) => el.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, code: code || `Key${k.toUpperCase()}`, bubbles: true, cancelable: true }));
+
+if (app) {
+  // ① 全新启动（无存档）：首帧即深色
+  ok(doc.documentElement.getAttribute('data-theme') === 'dark', '① 全新启动首帧为深色',
+    doc.documentElement.getAttribute('data-theme'));
+  ok(app.state.theme === 'dark', '① state 默认 theme=dark', app.state.theme);
+
+  // ② 按钮：dark → light → dark 两档循环，永不出现第三档
+  click(doc.getElementById('btn-theme')); await sleep(150);
+  ok(app.state.theme === 'light', '② 按钮点一下：dark → light', app.state.theme);
+  ok(doc.documentElement.getAttribute('data-theme') === 'light', '② data-theme=light',
+    doc.documentElement.getAttribute('data-theme'));
+  click(doc.getElementById('btn-theme')); await sleep(150);
+  ok(app.state.theme === 'dark', '② 再点一下：light → dark', app.state.theme);
+
+  // ③ T 快捷键同理
+  key(doc.body, 't', 'KeyT'); await sleep(150);
+  ok(app.state.theme === 'light', '③ T 键：dark → light', app.state.theme);
+  key(doc.body, 't', 'KeyT'); await sleep(150);
+  ok(app.state.theme === 'dark', '③ T 键：light → dark', app.state.theme);
+
+  // ④ 旧存档 th:'auto' 清洗为默认深色
+  {
+    const { deserialize } = await import('../src/app/state.js');
+    const back = deserialize({ v: 1, th: 'auto', k: 'cartesian', pl: [['x^2', '', 1]] });
+    ok(back.theme === 'dark', '④ 旧存档 th:auto 清洗为默认深色', back.theme);
+    // 当前生效主题解析：任何非法值都落深色
+    const { resolveTheme } = await import('../src/render/theme.js');
+    ok(resolveTheme('dark') === 'dark' && resolveTheme('light') === 'light'
+      && resolveTheme('auto') === 'dark' && resolveTheme(undefined) === 'dark',
+      '④ resolveTheme 只认 light，其余全落深色');
+  }
+
+  // ⑤ 浅色落盘后刷新：首帧即浅色（防闪烁脚本仍工作）
+  click(doc.getElementById('btn-theme')); await sleep(150); // → light
+  ok(app.state.theme === 'light', '⑤ 前置：切到浅色', app.state.theme);
+  await sleep(700); // _scheduleSave 是 500ms 防抖：等它真正落盘
+  const iframe2 = document.createElement('iframe');
+  iframe2.style.cssText = 'position:absolute;left:-9999px;top:0;width:1000px;height:600px;border:0';
+  iframe2.src = '../index.html';
+  document.body.appendChild(iframe2);
+  await new Promise((r) => iframe2.addEventListener('load', r, { once: true }));
+  await sleep(600);
+  const doc2 = iframe2.contentDocument;
+  // 首帧内联脚本写入的 data-theme（应用启动前就该是 light）
+  ok(doc2.documentElement.getAttribute('data-theme') === 'light', '⑤ 落盘浅色后刷新首帧为浅色',
+    doc2.documentElement.getAttribute('data-theme'));
+  iframe2.remove();
+  localStorage.removeItem('formula-animation-lab:state:v1');
+  localStorage.removeItem('formula-animate:state:v1');
+}
+
+ok(errs.length === 0, '全程无运行时错误', errs.join(' | '));
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

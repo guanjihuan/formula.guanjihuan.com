@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>指针捕获失败时的拖拽自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>指针捕获失败时的拖拽 自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 在真应用（iframe）里验证：setPointerCapture 抛错时，手势不能跟着一起废掉。
+//
+// 成因（曾经的真实缺陷）：PlotCanvas._down 里直接调 setPointerCapture。
+// 指针已经抬起、或事件是合成的（自动化、无障碍工具、某些扩展）时它会抛
+// NotFoundError；这一抛把后面的 this._drag 整个跳过 —— 平移/旋转手势失效，
+// 还会刷一条未捕获异常。可选调用（?.）只挡「方法不存在」，挡不住「调用抛错」。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const el = app.canvas.main;
+
+  // 让捕获像「指针已经抬起」那样失败
+  const nativeCapture = el.setPointerCapture.bind(el);
+  el.setPointerCapture = () => {
+    throw new win.DOMException('No active pointer with the given id is found.', 'NotFoundError');
+  };
+
+  const drag = async (fromX, toX) => {
+    const r = el.getBoundingClientRect();
+    const y = r.top + r.height / 2;
+    el.dispatchEvent(new win.PointerEvent('pointerdown', {
+      pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1,
+      clientX: r.left + fromX, clientY: y, bubbles: true, cancelable: true,
+    }));
+    win.dispatchEvent(new win.PointerEvent('pointermove', {
+      pointerId: 7, pointerType: 'mouse', isPrimary: true, button: -1, buttons: 1,
+      clientX: r.left + toX, clientY: y, bubbles: true, cancelable: true,
+    }));
+    win.dispatchEvent(new win.PointerEvent('pointerup', {
+      pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 0,
+      clientX: r.left + toX, clientY: y, bubbles: true, cancelable: true,
+    }));
+    await sleep(120);
+  };
+
+  // ① 2D 平移：xMin 必须跟着动
+  const xMin0 = app.state.view2d.xMin;
+  const xMax0 = app.state.view2d.xMax;
+  await drag(300, 420);
+  ok(app.state.view2d.xMin !== xMin0 || app.state.view2d.xMax !== xMax0,
+    '捕获失败时 2D 拖拽照样平移',
+    `x ${xMin0}~${xMax0} → ${app.state.view2d.xMin}~${app.state.view2d.xMax}`);
+
+  // ② 3D 旋转：yaw 必须跟着动
+  app.setKind('surface');
+  await sleep(500);
+  const yaw0 = app.state.view3d.yaw;
+  await drag(300, 420);
+  ok(app.state.view3d.yaw !== yaw0,
+    '捕获失败时 3D 拖拽照样旋转',
+    `yaw ${yaw0} → ${app.state.view3d.yaw}`);
+  app.setKind('cartesian');
+  await sleep(400);
+
+  // ③ 捕获恢复正常后，手势依然正常（别把「捕获成功」也一起弄坏）
+  el.setPointerCapture = nativeCapture;
+  const xMin1 = app.state.view2d.xMin;
+  await drag(300, 420);
+  ok(app.state.view2d.xMin !== xMin1,
+    '捕获正常时 2D 拖拽照常平移',
+    `xMin ${xMin1} → ${app.state.view2d.xMin}`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

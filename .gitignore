@@ -1,0 +1,8 @@
+# 界面审查用的临时截图（不进版本库）
+.shots/
+
+# 审查 / 调试用的临时脚本与产物（不进版本库）
+tmp-audit*/
+tmp-*.mjs
+tmp-*.html
+tmp-shots/

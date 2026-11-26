@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>改色后轨迹残影层必须清空（不能留着旧颜色）</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>改色后轨迹残影层必须清空（不能留着旧颜色）</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：曲线「隐藏」按钮会调 clearTrail()（残影里存着旧像素），
+// 但「更换颜色」的色块按钮不会 —— 改完色，轨迹层里还留着旧颜色的残影。
+// 轨迹模式选「累积保持」时残影永远不淡，旧颜色就一直挂在屏幕上
+// （画面与用户设定的颜色对不上）。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const ta = win.document.querySelector('#plot-list textarea.f-input');
+  ta.value = 'A*sin(x)';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(600);
+  // 给 A 开启动画（曲线要动，轨迹层才有东西可攒）
+  const item = [...win.document.querySelectorAll('#param-list .param-item')]
+    .find((el) => el.querySelector('.p-name')?.textContent.includes('A'));
+  const chk = item && item.querySelector('input[type=checkbox]');
+  if (chk && !chk.checked) {
+    chk.checked = true;
+    chk.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  await sleep(300);
+  // 轨迹模式：累积保持（残影不淡，旧颜色会一直挂着）
+  const sel = win.document.getElementById('style-trace');
+  sel.value = 'keep';
+  sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await sleep(200);
+  ok(app.state.style.trace === 'keep', '轨迹模式为累积保持', app.state.style.trace);
+
+  // 播一会儿，让残影层里攒下像素
+  app.play();
+  await sleep(700);
+  app.pause();
+  await sleep(120);
+  const trail = app.canvas.trail;
+  const ctx = trail.getContext('2d');
+  const before = ctx.getImageData(0, 0, trail.width, trail.height).data;
+  let nBefore = 0;
+  for (let i = 3; i < before.length; i += 4) if (before[i] > 0) nBefore++;
+  ok(nBefore > 100, '播放后轨迹层里确实有残影像素', `${nBefore} 个不透明像素`);
+
+  // 点色块换色
+  const sw = win.document.querySelector('#plot-list .swatch');
+  ok(!!sw, '找到曲线色块');
+  sw.click();
+  await sleep(300);
+  const after = ctx.getImageData(0, 0, trail.width, trail.height).data;
+  let nAfter = 0;
+  for (let i = 3; i < after.length; i += 4) if (after[i] > 0) nAfter++;
+  ok(nAfter === 0, '改色后轨迹层被清空（不残留旧颜色的残影）', `改色后还有 ${nAfter} 个不透明像素`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

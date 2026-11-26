@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>符号键盘：常用符号一个不缺，点一下就插到光标处</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>符号键盘：常用符号一个不缺，点一下就插到光标处</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+// ① 键盘里只有 50 来个键：\leq \geq \neq \land \lor 这些条件里天天用的
+//    关系符、\tanh \coth \arctan 之类、以及 [ ] { } 范数 全都没有；
+// ② \lceil 的光标偏移写成了 7（应为 6）—— 点一下 \lceil，光标停在
+//    「\rce|il」的命令名中间，用户接着打的字全成了命令名的一部分；
+// ③ 键盘搬到了独立模块后，没跟着搬 insertAt 用到的 autoGrow，
+//    插入后输入框不重新计算高度。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const st = app.state;
+  st.kind = 'cartesian';
+  st.plots = [{ id: 'p1', text: 'x', text2: '', visible: true }];
+  app.structuralChange(true);
+  await sleep(200);
+
+  const ta = win.document.querySelector('textarea.f-input');
+  ok(!!ta, '找得到公式输入框');
+
+  const groups = [...win.document.querySelectorAll('#keypad .kp-group')].map((g) => g.textContent);
+  const buttons = [...win.document.querySelectorAll('#keypad .kp')];
+  ok(groups.length >= 8, '键盘分了组', groups.join(' / '));
+  ok(buttons.length >= 100, '键位数量够用', `${buttons.length} 个键`);
+
+  // 每个键都要有渲染好的 KaTeX 标签（不能是一片红字或空白）
+  const noLabel = buttons.filter((b) => !b.querySelector('.katex')).map((b) => b.title);
+  ok(noLabel.length === 0, '每个键都有渲染好的标签', noLabel.slice(0, 5).join(' | '));
+
+  // 常用符号一个都不能少
+  const titles = buttons.map((b) => b.title);
+  const mustHave = [
+    '\\frac{}{}', '\\sqrt{}', '\\sqrt[n]{}', '^{}', '_{}',
+    '\\left(\\right)', '\\left[\\right]', '\\left\\{\\right\\}',
+    '\\left|\\right|', '\\left\\|\\right\\|', '\\lfloor\\rfloor', '\\lceil\\rceil',
+    '\\sin()', '\\cos()', '\\tan()', '\\cot()', '\\sec()', '\\csc()',
+    '\\arcsin()', '\\arccos()', '\\arctan()', '\\arccot()', '\\arcsec()', '\\arccsc()',
+    '\\sinh()', '\\cosh()', '\\tanh()', '\\coth()', '\\arsinh()', '\\arcosh()', '\\artanh()',
+    '\\sin^{-1}()', '\\cos^{-1}()', '\\tan^{-1}()', '\\sin^2()', '\\cos^2()', '\\tan^2()',
+    'e^{}', '2^{}', '10^{}', '\\ln()', '\\log()', '\\log_{}{}', '\\lg()', '\\log_{2}()',
+    '\\log_{10}()', '\\exp()',
+    '\\abs()', '\\min()', '\\max()', '\\floor()', '\\ceil()',
+    '\\operatorname{round}()', '\\operatorname{sign}()', '\\operatorname{gcd}()',
+    '\\operatorname{lcm}()', '\\operatorname{erf}()',
+    '\\operatorname{factorial}()', '\\operatorname{nthRoot}()',
+    '\\operatorname{hypot}()', '\\operatorname{atan2}()', '\\Gamma()',
+    '\\cbrt()', '\\operatorname{sech}()', '\\operatorname{csch}()', '\\deg()',
+    '\\hat{}', '\\bar{}', '\\vec{}', '\\overline{}', '\\underline{}',
+    '\\tilde{}', '\\dot{}', '\\ddot{}',
+    '\\leq ', '\\geq ', '\\neq ', ' = ', '\\approx ', '\\equiv ',
+    '\\land ', '\\lor ', '\\neg ',
+    ' + ', ' - ', ' \\times ', ' \\div ', ' \\cdot ', ' \\bmod ', ' % ',
+    '\\alpha ', '\\beta ', '\\gamma ', '\\delta ', '\\epsilon ', '\\varepsilon ',
+    '\\zeta ', '\\eta ', '\\theta ', '\\vartheta ', '\\iota ', '\\kappa ',
+    '\\lambda ', '\\mu ', '\\nu ', '\\xi ', '\\pi ', '\\rho ', '\\sigma ', '\\tau ',
+    '\\upsilon ', '\\phi ', '\\varphi ', '\\chi ', '\\psi ', '\\omega ',
+    '\\Gamma ', '\\Delta ', '\\Theta ', '\\Lambda ', '\\Xi ', '\\Pi ', '\\Sigma ',
+    '\\Upsilon ', '\\Phi ', '\\Psi ', '\\Omega ',
+    '\\pi ', 'e', '\\infty ', '\\hbar ', '\\ell ', '!',
+  ];
+  const missing = mustHave.filter((t) => !titles.includes(t));
+  ok(missing.length === 0, '常用符号一个不缺', missing.join(' | '));
+
+  // 逐个点一遍：插入的内容要与键上写的完全一致，
+  // 且光标要落在「该填内容的地方」（定界符内部），不能停在片段末尾
+  const OPEN = /(\{|\(|\[|\\lbrace|\\lceil|\\lfloor|\|)$/;
+  const CLOSE = /^(\}|\)|\]|\\right|\\rfloor|\\rceil)/;
+  const hasSlot = (t) => /\{\}|\(\)/.test(t) || /^\\left|^\\floor|^\\ceil/.test(t);
+  const bad = [];
+  for (const btn of buttons) {
+    const t = btn.title;
+    ta.focus();
+    ta.value = '';
+    ta.setSelectionRange(0, 0);
+    btn.click();
+    const v = ta.value;
+    const c = ta.selectionStart;
+    if (v !== t) { bad.push(`${t} 插入成了 “${v}”`); continue; }
+    if (hasSlot(t)) {
+      const before = v.slice(0, c);
+      const after = v.slice(c);
+      if (!OPEN.test(before) || !CLOSE.test(after)) {
+        bad.push(`${t} 光标落在 “${before.slice(-6)}|${after.slice(0, 6)}”`);
+      }
+    }
+  }
+  ok(bad.length === 0, '每个键都插对了、光标也对', bad.slice(0, 6).join(' | '));
+
+  // 还没点过输入框就直接按键盘：不能无声吞掉这次点击（要兜到第一个输入框）
+  {
+    ta.blur();
+    ta.value = '';
+    ta.setSelectionRange(0, 0);
+    const b = buttons.find((x) => x.title === '\\frac{}{}');
+    b.click();
+    ok(ta.value === '\\frac{}{}', '没先点输入框也能插进去', JSON.stringify(ta.value));
+  }
+
+  // 端到端：用键盘敲出一条真公式，公式框不该报错
+  const btnOf = (t) => buttons.find((b) => b.title === t);
+  const errEl = ta.closest('.plot-item').querySelector('.f-error');
+  // 在光标处补一个字（模拟用户接着打字），再触发一次输入
+  const typeAt = async (ch) => {
+    const c = ta.selectionStart;
+    ta.value = ta.value.slice(0, c) + ch + ta.value.slice(c);
+    ta.setSelectionRange(c + ch.length, c + ch.length);
+    ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(220);
+  };
+  const compose = async (key, ch) => {
+    ta.focus();
+    ta.value = '';
+    ta.setSelectionRange(0, 0);
+    btnOf(key).click();
+    await typeAt(ch);
+  };
+
+  await compose('\\sin()', 'x');
+  ok(ta.value === '\\sin(x)', '键盘敲出的公式内容正确', ta.value);
+  ok(!errEl.textContent.trim(), '键盘敲出的公式没有报错', errEl.textContent.trim());
+
+  // 标注与角度：点一下键、填上内容，公式要能画出来（不能报「未知函数 hat」）
+  await compose('\\hat{}', 'x');
+  ok(ta.value === '\\hat{x}', '标注键插入的内容正确', ta.value);
+  ok(!errEl.textContent.trim(), '\\hat{x} 能画出来', errEl.textContent.trim());
+
+  await compose('\\deg()', '30');
+  ok(ta.value === '\\deg(30)', '角度键插入的内容正确', ta.value);
+  ok(!errEl.textContent.trim(), '\\deg(30) 能画出来', errEl.textContent.trim());
+
+  await compose('\\vec{}', 'v');
+  ok(!errEl.textContent.trim(), '\\vec{v} 能画出来', errEl.textContent.trim());
+
+  // 「有没有必然报错的死键」在 Node 端查（tests/keypad.test.mjs）：那里直接跑解析，
+  // 不用等界面里 debounce 过的报错条 —— 界面这条路会给出「全都通过」的假放心。
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

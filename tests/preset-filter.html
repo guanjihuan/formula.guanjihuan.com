@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预设分类筛选：筛进去之后必须能退出来</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1100px; height: 620px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>预设分类筛选：选中某个分类后，「全部」chip 必须仍然可见可点（能退出筛选）</h1>
+<iframe id="app" src="../index.html" width="1100" height="620"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+// applyFilter 的可见性循环扫的是 root.querySelectorAll('[data-cat]')，
+// 而 chips 自己也带 data-cat —— 点中某个分类后，其余 chips（含「全部」）
+// 一并被藏起。界面上只剩当前分类的卡片和它自己的 chip，用户没有任何
+// 途径切回「全部」，筛选成了单程门。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const doc = win.document;
+  // 预设画廊在侧栏「预设」页签里，先切过去
+  doc.querySelector('.side-tab[data-tab="presets"]').click();
+  await sleep(300);
+
+  const chips = () => [...doc.querySelectorAll('#preset-grid .preset-cat')];
+  const visibleChips = () => chips().filter((c) => !c.hidden && c.offsetParent !== null);
+  const allChip = () => chips().find((c) => c.dataset.cat === 'all');
+  const visibleCards = () => [...doc.querySelectorAll('#preset-grid .preset-card')].filter((c) => !c.hidden);
+  const pressed = () => chips().filter((c) => c.getAttribute('aria-pressed') === 'true').map((c) => c.dataset.cat);
+
+  ok(chips().length >= 2, '① 分类 chips 已渲染', String(chips().length));
+  ok(pressed().join(',') === 'all', '① 初始「全部」处于选中态', pressed().join(','));
+
+  // ② 点一个非「全部」的分类
+  const target = chips().find((c) => c.dataset.cat !== 'all');
+  target.click();
+  await sleep(100);
+  ok(pressed().join(',') === target.dataset.cat, '② 点分类后该分类选中', pressed().join(','));
+  ok(visibleCards().length > 0 && visibleCards().length < 64,
+    '② 卡片被筛到该分类', String(visibleCards().length));
+
+  // ③ 关键回归点：其余 chips（尤其「全部」）必须仍然可见
+  const all = allChip();
+  ok(!all.hidden && all.offsetParent !== null,
+    '③ 筛选后「全部」chip 仍可见（旧实现会把它藏掉）');
+  ok(visibleChips().length === chips().length,
+    '③ 所有 chips 都仍在（点哪个都不该丢掉退出入口）',
+    `${visibleChips().length}/${chips().length}`);
+
+  // ④ 点「全部」退出筛选
+  all.click();
+  await sleep(100);
+  ok(pressed().join(',') === 'all', '④ 点「全部」回到不筛选', pressed().join(','));
+  const total = doc.querySelectorAll('#preset-grid .preset-card').length;
+  ok(visibleCards().length === total, '④ 卡片全部恢复可见', `${visibleCards().length}/${total}`);
+
+  // ⑤ 再筛一次 → 点另一个分类：分类间也能互切（chips 行不该只服务第一次点击）
+  const others = chips().filter((c) => c.dataset.cat !== 'all');
+  others[0].click(); await sleep(80);
+  others[1].click(); await sleep(80);
+  ok(pressed().join(',') === others[1].dataset.cat, '⑤ 分类之间可以直接互切', pressed().join(','));
+  all.click(); await sleep(80);
+  ok(visibleCards().length === total, '⑤ 互切后仍能回到「全部」', String(visibleCards().length));
+
+  // ⑥ 读屏公告跟着走（切筛选后的唯一反馈渠道）
+  const live = doc.querySelector('#preset-grid [role="status"]');
+  others[0].click(); await sleep(80);
+  ok(live && /显示 \d+ 个预设/.test(live.textContent || ''),
+    '⑥ aria-live 公报筛选结果', live && live.textContent);
+
+  // ⑦ 组内排序：可按名称/坐标系重排，也能切回编排顺序
+  const sortSel = doc.querySelector('#preset-grid .preset-sort');
+  ok(!!sortSel, '⑦ 排序下拉存在');
+  if (sortSel) {
+    const byCat = () => {
+      const map = new Map();
+      for (const c of doc.querySelectorAll('#preset-grid .preset-card')) {
+        const k = c.dataset.cat;
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push(c.querySelector('.pc-title').textContent.trim());
+      }
+      return map;
+    };
+    const before = byCat();
+    const collator = new Intl.Collator('zh-Hans-CN', { numeric: true });
+    sortSel.value = 'title';
+    sortSel.dispatchEvent(new Event('change'));
+    await sleep(120);
+    const after = byCat();
+    let sortedOk = true;
+    for (const [k, list] of after) {
+      const s = [...list].sort((a, b) => collator.compare(a, b));
+      if (s.join('|') !== list.join('|')) { sortedOk = false; break; }
+    }
+    ok(sortedOk, '⑦ 按名称排序后每组内按字典序排列');
+    sortSel.value = 'cat';
+    sortSel.dispatchEvent(new Event('change'));
+    await sleep(120);
+    const back = byCat();
+    let same = true;
+    for (const [k, list] of back) {
+      if (list.join('|') !== (before.get(k) || []).join('|')) { same = false; break; }
+    }
+    ok(same, '⑦ 切回编排顺序后恢复原次序');
+  }
+
+  // ⑧ 坐标系筛选：与分类筛选叠加（取交集）。以前只有「按坐标系排序」——
+  // 那只是挪动卡片的位置，用户还是得自己在一屏里挑；筛选才是「只看这类」。
+  const kindChips = () => [...doc.querySelectorAll('#preset-grid .preset-kind-chip')];
+  const visibleTitles = () => [...doc.querySelectorAll('#preset-grid .preset-card')]
+    .filter((c) => !c.hidden).map((c) => c.querySelector('.pc-title').textContent.trim());
+  const visibleKinds = () => [...doc.querySelectorAll('#preset-grid .preset-card')]
+    .filter((c) => !c.hidden).map((c) => c.dataset.kind);
+  ok(kindChips().length >= 2, '⑧ 坐标系筛选行存在', String(kindChips().length));
+  // 先把分类筛选退回「全部」：极坐标预设全在「经典曲线」一类，分类还锁着就没有交集可看
+  all.click();
+  await sleep(80);
+  const kindAll = kindChips().find((c) => c.dataset.kind === 'all');
+  const polar = kindChips().find((c) => c.dataset.kind === 'polar');
+  ok(!!kindAll && !!polar, '⑧ 有「全部」与「极坐标」chip');
+  if (polar) {
+    polar.click();
+    await sleep(120);
+    const kinds = [...new Set(visibleKinds())];
+    ok(kinds.length === 1 && kinds[0] === 'polar',
+      '⑧ 点「极坐标」后只剩极坐标卡片', kinds.join(','));
+    const polarOnly = visibleTitles().length;
+    ok(polarOnly > 0 && polarOnly < total,
+      '⑧ 极坐标筛选确实筛掉了一部分', `${polarOnly}/${total}`);
+    ok(kindChips().filter((c) => c.getAttribute('aria-pressed') === 'true')
+      .map((c) => c.dataset.kind).join(',') === 'polar',
+      '⑧ 坐标系 chip 有 aria-pressed 选中态');
+
+    // ⑨ 与分类筛选叠加（交集）：极坐标 + 「经典曲线」类（极坐标预设都在这一类）
+    const cat = chips().find((c) => c.dataset.cat === 'curves')
+      || chips().find((c) => c.dataset.cat !== 'all');
+    cat.click();
+    await sleep(120);
+    const both = [...doc.querySelectorAll('#preset-grid .preset-card')]
+      .filter((c) => !c.hidden);
+    ok(both.length > 0, '⑨ 分类与坐标系筛选取交集（非空）', `${both.length} 张`);
+    ok(both.every((c) => c.dataset.kind === 'polar' && c.dataset.cat === cat.dataset.cat),
+      '⑨ 分类与坐标系筛选取交集', `${both.length} 张`);
+    ok(both.length <= polarOnly,
+      '⑨ 交集不比分项更多', `${both.length} vs ${polarOnly}`);
+
+    // ⑩ 组标题：组里一张都不剩时，标题也要藏掉（否则只剩一排空标题）
+    const visibleTitles2 = [...doc.querySelectorAll('#preset-grid .preset-group-title')]
+      .filter((t) => !t.hidden);
+    const emptyTitles = visibleTitles2.filter((t) => {
+      let n = t.nextElementSibling;
+      while (n && !n.classList.contains('preset-group-title')) {
+        if (n.classList.contains('preset-card') && !n.hidden) return false;
+        n = n.nextElementSibling;
+      }
+      return true;
+    });
+    ok(emptyTitles.length === 0, '⑩ 筛选后没有空组标题', String(emptyTitles.length));
+
+    // ⑪ 读屏公告里带上坐标系名
+    const live2 = doc.querySelector('#preset-grid [role="status"]');
+    ok(live2 && /极坐标/.test(live2.textContent || ''),
+      '⑪ aria-live 公报里含坐标系名', live2 && live2.textContent);
+
+    // ⑫ 退出：坐标系「全部」+ 分类「全部」→ 卡片全回来
+    kindAll.click();
+    await sleep(80);
+    all.click();
+    await sleep(80);
+    ok(visibleTitles().length === total, '⑫ 退出全部筛选后卡片全回来',
+      `${visibleTitles().length}/${total}`);
+  }
+
+  // ⑬ chips 上的数量：分面计数 —— 每个选项显示「按另一行筛选后还剩几条」
+  const countOf = (chip) => {
+    const el = chip.querySelector('.preset-chip-count');
+    return el ? Number(el.textContent) : NaN;
+  };
+  const cardsByCat = (id) => [...doc.querySelectorAll('#preset-grid .preset-card')]
+    .filter((c) => c.dataset.cat === id).length;
+  const cardsByKind = (k) => [...doc.querySelectorAll('#preset-grid .preset-card')]
+    .filter((c) => c.dataset.kind === k).length;
+  all.click(); kindAll.click(); await sleep(120);
+
+  const catCountsOk = chips().every((c) => {
+    const want = c.dataset.cat === 'all' ? total : cardsByCat(c.dataset.cat);
+    return countOf(c) === want;
+  });
+  ok(catCountsOk, '⑬ 分类 chips 上的数量 = 该类预设数',
+    chips().map((c) => `${c.dataset.cat}:${countOf(c)}`).join(' '));
+
+  const kindCountsOk = kindChips().every((c) => {
+    const want = c.dataset.kind === 'all' ? total : cardsByKind(c.dataset.kind);
+    return countOf(c) === want;
+  });
+  ok(kindCountsOk, '⑬ 坐标系 chips 上的数量 = 该坐标系预设数',
+    kindChips().map((c) => `${c.dataset.kind}:${countOf(c)}`).join(' '));
+
+  // ⑭ 数量随另一行的筛选变化（交叉筛选后，分类 chips 显示的是交集条数）
+  const cat3 = chips().find((c) => c.dataset.cat !== 'all');
+  cat3.click(); await sleep(120);
+  const wantAfter = [...doc.querySelectorAll('#preset-grid .preset-card')]
+    .filter((c) => !c.hidden).length;
+  ok(countOf(cat3) === wantAfter,
+    '⑭ 选中分类后，该 chip 的数量 = 当前可见卡片数',
+    `${countOf(cat3)} vs ${wantAfter}`);
+
+  // ⑮ 另一行的 chips 数量也跟着收窄：分类锁死后，坐标系 chip 只报交集
+  const polarChip = kindChips().find((c) => c.dataset.kind === 'polar');
+  const polarVisible = [...doc.querySelectorAll('#preset-grid .preset-card')]
+    .filter((c) => !c.hidden && c.dataset.kind === 'polar').length;
+  ok(countOf(polarChip) === polarVisible,
+    '⑮ 坐标系 chip 的数量 = 当前分类下的该坐标系条数',
+    `${countOf(polarChip)} vs ${polarVisible}`);
+
+  // ⑯~⑳ 搜索：280+ 条预设靠翻分组找不动了，搜索框是刚需
+  const search = doc.querySelector('#preset-grid .preset-search');
+  const type = (v) => {
+    search.value = v;
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const visibleCards2 = () => [...doc.querySelectorAll('#preset-grid .preset-card')].filter((c) => !c.hidden);
+  ok(!!search, '⑯ 搜索框存在');
+  if (search) {
+    all.click(); kindAll.click();
+    await sleep(80);
+    type('高斯');
+    await sleep(150);
+    const hit = visibleCards2();
+    ok(hit.length > 0 && hit.length < total, '⑯ 搜索「高斯」筛出部分卡片', `${hit.length}/${total}`);
+    ok(hit.every((c) => c.querySelector('.pc-title').textContent.includes('高斯')
+      || c.querySelector('.pc-tex').textContent.includes('高斯')),
+      '⑯ 命中的卡片都真的含关键词');
+    // 分面计数跟着搜索走：「全部」chip 上的数字 = 当前命中数
+    ok(countOf(all) === hit.length, '⑯ 搜索时「全部」chip 的数量 = 命中数',
+      `${countOf(all)} vs ${hit.length}`);
+
+    // ⑰ 搜索与分类筛选取交集
+    const mlChip = chips().find((c) => c.dataset.cat === 'ml');
+    if (mlChip) {
+      mlChip.click();
+      await sleep(120);
+      const both2 = visibleCards2();
+      ok(both2.length <= hit.length, '⑰ 搜索 + 分类取交集（不比搜索本身多）',
+        `${both2.length} vs ${hit.length}`);
+      ok(both2.every((c) => c.dataset.cat === 'ml'), '⑰ 交集里的卡片都属于该分类');
+      all.click();   // 分类筛选退回「全部」（chip 是按钮，再点一次还是选中它）
+      await sleep(80);
+    }
+
+    // ⑱ 搜不到时给提示（空网格不说人话，用户会以为页面坏了）
+    type('这个预设肯定不存在zzz');
+    await sleep(150);
+    ok(visibleCards2().length === 0, '⑱ 搜不到时卡片全藏', String(visibleCards2().length));
+    const emptyBox = doc.querySelector('#preset-grid .preset-empty');
+    ok(emptyBox && !emptyBox.hidden, '⑱ 搜不到时给出空状态提示');
+
+    // ⑲ 清空搜索 → 卡片全回来
+    type('');
+    await sleep(150);
+    ok(visibleCards2().length === total, '⑲ 清空搜索后卡片全回来',
+      `${visibleCards2().length}/${total}`);
+    ok(emptyBox && emptyBox.hidden, '⑲ 清空搜索后空状态提示收起来');
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

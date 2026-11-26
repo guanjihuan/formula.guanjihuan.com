@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分享链接导入与本地草稿自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  iframe { width: 1000px; height: 560px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>打开别人的分享链接：不能静默毁掉用户自己的工作</h1>
+<p>三条规矩：① 本地草稿不被别人的内容顶掉；② 导入内容只作临时画面，用户真编辑了才落盘；
+③ 导入前的工作能一步撤销回来（Ctrl+Z 不许跳过它）。</p>
+<iframe id="a" src="../index.html"></iframe>
+<iframe id="b" src="about:blank"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 为什么单独起一个浏览器自检：「导入别人的分享链接」这条路径要同时经过
+// localStorage、地址栏 hash、撤销栈三样浏览器侧的东西，node 侧的回归锁
+// （tests/regression.test.mjs）一个都碰不到。
+//
+// 曾经的三个真问题（都已修）：
+//   ① hashchange 导入会立刻落盘 → 用户自己的草稿被别人的内容覆盖且不可恢复；
+//   ② 新标签页打开链接不立刻落盘、pagehide 才落盘 —— 同一份链接两种行为；
+//   ③ 导入整块换掉 state 却没进撤销栈 → 第一次 Ctrl+Z 跳过了导入前的工作。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win, timeout = 15000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+const loadFrame = (el, src) => new Promise((res) => {
+  el.addEventListener('load', () => res(el.contentWindow), { once: true });
+  el.src = src;
+});
+
+const KEY = 'formula-animation-lab:state:v1';
+const readLS = () => localStorage.getItem(KEY) || '';
+const has = (s, needle) => (s || '').includes(needle);
+
+const frameA = document.getElementById('a');
+const frameB = document.getElementById('b');
+await new Promise((r) => frameA.addEventListener('load', r, { once: true }));
+const winA = frameA.contentWindow;
+const appA = await waitApp(winA);
+ok(!!appA, '应用启动');
+
+if (appA) {
+  // ① 先造一个本地草稿（用户自己的工作）
+  appA.state.plots[0].text = 'DRAFT_MARKER_XYZ';
+  appA.dirty();
+  await sleep(1200);
+  ok(has(readLS(), 'DRAFT_MARKER_XYZ'), '草稿已落盘', readLS().slice(0, 80));
+
+  // ② 造一个「别人分享的内容」（不动 app 的状态：改了就没法验「导入前的工作」）
+  const { encodeShareUrl } = await import('../src/app/state.js');
+  const sharedState = JSON.parse(JSON.stringify(appA.state));
+  sharedState.plots[0].text = 'SHARED_MARKER_XYZ';
+  const url = encodeShareUrl(sharedState);
+  const payload = url.slice(url.indexOf('#'));
+
+  // ③ 同一个标签页里改 hash（模拟「粘贴别人的分享链接」）
+  winA.location.hash = payload;
+  await sleep(1500);
+  ok(appA.state.plots[0].text === 'SHARED_MARKER_XYZ', 'hashchange 后画面换成了分享内容', appA.state.plots[0].text);
+  ok(has(readLS(), 'DRAFT_MARKER_XYZ'), 'hashchange：本地草稿仍在（不该被别人的内容顶掉）', readLS().slice(0, 100));
+  ok(!has(readLS(), 'SHARED_MARKER_XYZ'), 'hashchange：分享内容没有被写进本地存档', readLS().slice(0, 100));
+
+  // ③b 导入前的工作必须能一步撤销回来（不能被这一步跳过去）
+  const stackTexts = () => (appA._history?.undoStack || []).map((s) => s.s?.pl?.[0]?.[0]).join(' | ');
+  ok(appA._history?.canUndo === true, 'hashchange：导入记了一步（撤销栈非空）', stackTexts());
+  appA._history.undo();
+  await sleep(300);
+  ok(appA.state.plots[0].text === 'DRAFT_MARKER_XYZ', 'hashchange：Ctrl+Z 退回导入前的内容', appA.state.plots[0].text);
+  appA._history.redo();
+  await sleep(300);
+  ok(appA.state.plots[0].text === 'SHARED_MARKER_XYZ', 'hashchange：Ctrl+Y 又回到分享内容', appA.state.plots[0].text);
+  ok(has(readLS(), 'DRAFT_MARKER_XYZ'), 'hashchange：导入会话里的撤销/重做不碰本地草稿', readLS().slice(0, 100));
+
+  // ④ 新标签页打开同一个链接：启动路径也不该覆盖草稿
+  const winB = await loadFrame(frameB, `../index.html${payload}`);
+  const appB = await waitApp(winB);
+  ok(!!appB, '接收方应用启动');
+  if (appB) {
+    ok(appB.state.plots[0].text === 'SHARED_MARKER_XYZ', '新标签页：画面是分享内容', appB.state.plots[0].text);
+    ok(has(readLS(), 'DRAFT_MARKER_XYZ'), '新标签页：本地草稿仍在', readLS().slice(0, 100));
+    // 新标签页里 Ctrl+Z：用户自己的工作应该还能退回来（不必删 hash 重开）
+    appB._history?.undo();
+    await sleep(300);
+    ok(appB.state.plots[0].text === 'DRAFT_MARKER_XYZ', '新标签页：Ctrl+Z 退回本地草稿', appB.state.plots[0].text);
+    ok(has(readLS(), 'DRAFT_MARKER_XYZ'), '新标签页：撤销后本地草稿仍在', readLS().slice(0, 100));
+  }
+
+  // ⑤ 用户在导入的内容上真的编辑了 → 此时才整体落盘（导入前的内容在撤销栈里）
+  appA.state.plots[0].text = 'EDITED_AFTER_IMPORT';
+  appA.dirty();
+  await sleep(1200);
+  ok(has(readLS(), 'EDITED_AFTER_IMPORT'), '编辑后：工作状态落盘', readLS().slice(0, 100));
+  ok(appA._history && appA._history.canUndo, '编辑后：可以撤销回到导入前的内容');
+
+  // ⑥ 正在改公式（260ms 防抖窗口内）时粘贴别人的分享链接：
+  //    挂起的重编译不能把导入内容写进本地草稿。
+  //    这正是漏网的第三条导入路径：hashchange 导入没有取消挂起的公式重编译，
+  //    那个回调在导入之后才跑 → recompile(false,…) → 落盘 → 用户的草稿被
+  //    别人的内容顶掉（_imported/_keepDraft 两道护栏也被它清掉）。
+  {
+    const ta = winA.document.querySelector('.f-input');
+    ok(!!ta, '公式输入框在');
+    if (ta) {
+      ta.value = 'typed_marker_xyz*x';
+      ta.dispatchEvent(new winA.Event('input', { bubbles: true }));
+      // 不等防抖到点（260ms）就改 hash —— 队列里必须真的还有东西
+      ok(!!appA.onFormulaInput, '防抖回调在');
+      winA.location.hash = payload;
+      await sleep(1500);
+      ok(appA.state.plots[0].text === 'SHARED_MARKER_XYZ',
+        '改公式中途导入：画面换成了分享内容', appA.state.plots[0].text);
+      // 精确看「曲线文本」那一项：分享内容的公式名会作为参数名留在 pc 里
+      // （参数表按名字存，SHARED_MARKER_XYZ 是个合法的参数名），
+      // 所以不能拿「整段 JSON 里有没有这个字符串」当判据。
+      const plText = () => {
+        try { const s = JSON.parse(readLS() || '{}'); return (s.pl && s.pl[0] && s.pl[0][0]) || ''; } catch { return ''; }
+      };
+      ok(plText() !== 'SHARED_MARKER_XYZ',
+        '改公式中途导入：分享内容没有被写进本地存档', plText());
+      ok(plText().includes('typed_marker_xyz'),
+        '改公式中途导入：用户自己的那一笔编辑还在（没被导入内容吞掉）', plText());
+    }
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('', `RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

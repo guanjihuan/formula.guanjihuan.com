@@ -1,0 +1,404 @@
+<!doctype html>
+<!--
+  导出渲染的浏览器端自检页（真画布，不依赖 node）：
+    用法：bash tests/export-render.sh   （需要 headless chromium）
+  页面把检查结果写进 <pre id="out">，最后一行是 RESULT: PASS / FAIL。
+  检查项：
+    ① 导出按「屏幕 CSS 布局 + 缩放变换」绘制 —— 把导出图缩回屏幕尺寸后，
+       与屏幕那一帧逐像素比较，平均差必须很小；
+       （旧做法「直接在导出像素里排版」留白/线宽/字号都不放大，差得明显）
+    ② 导出画布的边（底边）不能出现白边
+    ③ 退化的绘图区必须被识别出来（不能静默导出空白图）
+    ④ 整条导出流水线：PNG / GIF / 视频都要产出非空文件（桩 app 跑真导出）
+-->
+<html><head><meta charset="utf-8"><title>导出渲染自检</title></head>
+<body style="margin:0;background:#fff"><pre id="out">running…</pre>
+<script src="../libs/math.js"></script>
+<script src="../libs/katex/katex.min.js"></script>
+<script type="module">
+const out = document.getElementById('out');
+const lines = [];
+const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
+let failed = 0;
+const check = (cond, name, extra = '') => {
+  if (!cond) failed++;
+  log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? '  — ' + extra : ''}`);
+};
+const rgbOf = (c) => (c[0] === '#')
+  ? [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)]
+  : c.match(/\d+/g).map(Number);
+
+// 解析 GIF 的块结构：数一数帧数、局部颜色表张数与总延时
+function parseGif(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let p = 6;                       // "GIF89a"
+  p += 2;                         // 逻辑屏幕宽
+  p += 2;                         // 逻辑屏幕高
+  const packed = dv.getUint8(p); p += 3;   // packed / 背景色 / 宽高比
+  if (packed & 0x80) p += (2 << (packed & 7)) * 3;   // 全局颜色表
+  let frames = 0, localTables = 0, localBytes = 0, delayTotal = 0;
+  while (p < bytes.length) {
+    const b = dv.getUint8(p);
+    if (b === 0x3b) break;         // trailer
+    if (b === 0x21) {              // 扩展块
+      const label = dv.getUint8(p + 1); p += 2;
+      if (label === 0xf9) {        // 图形控制块：延时在这里
+        delayTotal += dv.getUint16(p + 2, true);   // GIF 的多字节字段是小端
+      }
+      while (p < bytes.length && dv.getUint8(p) !== 0) {
+        const sz = dv.getUint8(p); p += sz + 1;
+      }
+      p += 1;
+    } else if (b === 0x2c) {       // 图像描述符：left(2) top(2) w(2) h(2) packed(1)
+      const ipacked = dv.getUint8(p + 8);
+      p += 10;
+      if (ipacked & 0x80) {
+        const n = 2 << (ipacked & 7);
+        localTables++; localBytes += n * 3; p += n * 3;
+      }
+      p += 1;                     // LZW 最小码长
+      while (p < bytes.length && dv.getUint8(p) !== 0) {
+        const sz = dv.getUint8(p); p += sz + 1;
+      }
+      p += 1;
+      frames++;
+    } else {
+      p++;
+    }
+  }
+  return { frames, localTables, localBytes, delayTotal };
+}
+
+try {
+  const { exportLayout, renderExportFrame, MAX_EXPORT_PIXELS } = await import('../src/app/export.js');
+  const { renderScene } = await import('../src/render/scene.js');
+  const { tokens } = await import('../src/render/theme.js');
+  const { defaultState } = await import('../src/app/state.js');
+  const { compileAll } = await import('../src/app/model.js');
+  const { computeValues } = await import('../src/app/anim.js');
+  const { autoFit } = await import('../src/app/model.js');
+
+  const CSS_W = 1200, CSS_H = 800;
+  const stubApp = { canvas: { cssW: CSS_W, cssH: CSS_H }, aspect: () => CSS_H / CSS_W };
+
+  const state = defaultState();
+  state.plots = [{ id: 'p1', text: 'sin(x)', text2: '', visible: true }];
+  const compiled = compileAll(state);
+  const values = computeValues(state, 0);
+  const tok = tokens('light');
+  const bg = rgbOf(tok.surface);
+
+  // 屏幕基准帧
+  const scr = document.createElement('canvas');
+  scr.width = CSS_W; scr.height = CSS_H;
+  renderScene(scr.getContext('2d'), CSS_W, CSS_H, state, values, compiled, tok, {});
+
+  // 新做法：按屏幕 CSS 布局 + 缩放变换
+  const layout = exportLayout(stubApp, 2048, { even: false });
+  const exp = document.createElement('canvas');
+  exp.width = layout.w; exp.height = layout.h;
+  const fr = renderExportFrame(exp.getContext('2d'), layout, state, values, compiled, tok, {});
+  check(!fr.degenerate, '导出帧没有退化', JSON.stringify(fr.degenerate));
+
+  // 旧做法：直接在导出像素里排版（对照）
+  const old = document.createElement('canvas');
+  old.width = layout.w; old.height = layout.h;
+  renderScene(old.getContext('2d'), layout.w, layout.h, state, values, compiled, tok, {});
+
+  const shrink = (src) => {
+    const c = document.createElement('canvas');
+    c.width = CSS_W; c.height = CSS_H;
+    const cx = c.getContext('2d');
+    cx.fillStyle = tok.surface; cx.fillRect(0, 0, CSS_W, CSS_H);
+    cx.drawImage(src, 0, 0, CSS_W, CSS_H);
+    return cx.getImageData(0, 0, CSS_W, CSS_H).data;
+  };
+  const base = scr.getContext('2d').getImageData(0, 0, CSS_W, CSS_H).data;
+  const diff = (a) => {
+    let sum = 0, n = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      for (let ch = 0; ch < 3; ch++) { sum += Math.abs(a[i + ch] - base[i + ch]); n++; }
+    }
+    return sum / n;
+  };
+  const dNew = diff(shrink(exp));
+  const dOld = diff(shrink(old));
+  log(`平均像素差：新做法 ${dNew.toFixed(3)} / 旧做法 ${dOld.toFixed(3)}`);
+  check(dNew < 2.5, '导出图缩回屏幕尺寸后与屏幕一致（留白/线宽/字号都随分辨率放大）', `平均差 ${dNew.toFixed(3)}`);
+  check(dNew < dOld / 2, '新做法明显优于「直接按导出像素排版」', `${dNew.toFixed(3)} vs ${dOld.toFixed(3)}`);
+
+  // 边缘不能有白边（背景没铺满）
+  const edge = exp.getContext('2d').getImageData(0, exp.height - 1, exp.width, 1).data;
+  check(edge[0] === bg[0] && edge[1] === bg[1] && edge[2] === bg[2],
+    '导出图底边是背景色（没有白边）', `${edge[0]},${edge[1]},${edge[2]} vs ${bg.join(',')}`);
+
+  // 退化绘图区必须被识别（不能静默导出空白图）
+  const tiny = exportLayout({ canvas: { cssW: 0, cssH: 0 }, aspect: () => 0.02 }, 2048, { even: false });
+  const tc = document.createElement('canvas');
+  tc.width = tiny.w; tc.height = tiny.h;
+  const tf = renderExportFrame(tc.getContext('2d'), tiny, state, values, compiled, tok, {});
+  check(!!tf.degenerate, '过窄的绘图区被标记为退化（导出时会报错而不是给空白图）',
+    `${tiny.w}×${tiny.h} degenerate=${tf.degenerate}`);
+  // ⑥ 整条导出流水线（帧生成 → 编码 → 产物）：用桩 app 跑真导出
+  {
+    const { exportPng, exportGif, exportMp4 } = await import('../src/app/export.js');
+    // 截住产物：记录 blob 的大小与文件头，不真的下载
+    const blobs = [];
+    const origCreate = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = (b) => { blobs.push(b); return origCreate(b); };
+    const mkApp = () => {
+      const st = defaultState();
+      st.plots = [{ id: 'p1', text: 'sin(x)', text2: '', visible: true }];
+      st.anim.duration = 2;
+      return {
+        state: st,
+        compiled: compileAll(st),
+        tok,
+        canvas: { cssW: CSS_W, cssH: CSS_H, frame: null },
+        aspect: () => CSS_H / CSS_W,
+        pause() {}, values: {},
+      };
+    };
+    const stub2 = mkApp();
+    await exportPng(stub2, { width: 800 });
+    check(blobs.length === 1 && blobs[0].size > 1000, 'PNG 导出产出非空文件',
+      blobs.length ? String(blobs[0].size) : '没有产物');
+    check(blobs.length === 1 && blobs[0].type === 'image/png', 'PNG 产物的 MIME 正确',
+      blobs.length ? blobs[0].type : '-');
+
+    const stub3 = mkApp();
+    await exportGif(stub3, { width: 320, fps: 12, duration: 1 });
+    const gif = blobs[1];
+    const head = gif ? new Uint8Array(await gif.slice(0, 6).arrayBuffer()) : null;
+    check(gif && gif.size > 1000, 'GIF 导出产出非空文件', gif ? String(gif.size) : '没有产物');
+    check(head && String.fromCharCode(...head.slice(0, 6)) === 'GIF89a', 'GIF 文件头正确',
+      head ? String.fromCharCode(...head) : '-');
+    // ⑤ GIF 只有一张全局颜色表：局部颜色表既撑大文件，又会让相邻帧颜色跳变
+    if (gif) {
+      const g = parseGif(new Uint8Array(await gif.arrayBuffer()));
+      log(`GIF 结构：${g.frames} 帧，局部颜色表 ${g.localTables} 张（${g.localBytes} 字节），总延时 ${g.delayTotal}×10ms`);
+      check(g.localTables === 0, 'GIF 没有多余的局部颜色表（全局调色板）', String(g.localTables));
+      check(g.frames > 1, 'GIF 帧数正确', String(g.frames));
+      // 总延时（10ms 单位）应对得上请求的 1 秒
+      check(Math.abs(g.delayTotal - 100) <= 12, 'GIF 的总播放时长与请求一致',
+        `${g.delayTotal}×10ms vs 100×10ms`);
+
+      // 画质回环：GIF 只有 8 位色，量化后必须还能还原成原来的画面
+      // （全局调色板若选得不好，后面的帧会被整体染色）
+      const gl = exportLayout(stub3, 320, { maxPixels: MAX_EXPORT_PIXELS.gif });
+      const ref = document.createElement('canvas');
+      ref.width = gl.w; ref.height = gl.h;
+      // 参考帧要跟导出第 0 帧完全一致：导出时 autoY 会逐帧 autoFit 窗口
+      const stRef = { ...stub3.state, view2d: { ...stub3.state.view2d } };
+      autoFit(stRef, stub3.compiled, computeValues(stub3.state, 0));
+      renderExportFrame(ref.getContext('2d'), gl, stRef, computeValues(stub3.state, 0), stub3.compiled, tok, {});
+      const bmp = await createImageBitmap(gif);
+      const dec = document.createElement('canvas');
+      dec.width = bmp.width; dec.height = bmp.height;
+      const dctx = dec.getContext('2d');
+      dctx.drawImage(bmp, 0, 0);
+      const pa = dctx.getImageData(0, 0, dec.width, dec.height).data;
+      const pb = ref.getContext('2d').getImageData(0, 0, ref.width, ref.height).data;
+      let sum = 0, cnt = 0;
+      for (let i = 0; i < Math.min(pa.length, pb.length); i += 4) {
+        for (let ch = 0; ch < 3; ch++) { sum += Math.abs(pa[i + ch] - pb[i + ch]); cnt++; }
+      }
+      const mean = sum / cnt;
+      log(`GIF 回环画质：平均差 ${mean.toFixed(2)}（${bmp.width}×${bmp.height}）`);
+      check(mean < 1, 'GIF 量化后画质没有明显劣化（全局调色板能还原原画面）', `平均差 ${mean.toFixed(2)}`);
+    }
+
+    const stub4 = mkApp();
+    // 视频导出依赖本机的编码器（WebCodecs / MediaRecorder），有的机器没有：
+    // 给它一个时限，超时算「跳过」而不是失败（本页其余检查已经覆盖渲染与 GIF）
+    //
+    // 注意：本页跑在 chromium 的 --virtual-time-budget 下，页面里的 setTimeout
+    // 走的是虚拟时钟 —— 抢跑的 20 秒会「瞬间」到期，于是这一项几乎总是走跳过分支，
+    // 视频导出这条路在别处也没有覆盖。真正跑视频导出的检查在
+    // tests/video-export.mjs（真实时钟 + CDP，不受虚拟时钟影响）。
+    const race = await Promise.race([
+      exportMp4(stub4, { width: 480, fps: 24, duration: 1 })
+        .then((v) => ({ done: true, ext: v }), (e) => ({ done: true, err: e })),
+      new Promise((r) => setTimeout(() => r({ done: false }), 20000)),
+    ]);
+    if (!race.done) {
+      log('（视频导出在本机 20 秒内没跑完，跳过这一项）');
+    } else if (race.err) {
+      log('（视频导出在本机不可用：' + (race.err && race.err.message) + '）');
+    } else {
+      const vid = blobs[2];
+      check(!!vid && vid.size > 1000, '视频导出产出非空文件', vid ? String(vid.size) : '没有产物');
+      check(race.ext === 'mp4' || race.ext === 'webm', '视频导出返回了文件后缀', String(race.ext));
+      log('视频格式：' + (race.ext || '-') + '，大小：' + (vid ? vid.size : '-'));
+    }
+    URL.createObjectURL = origCreate;
+  }
+
+  // ⑩ MediaRecorder 兜底路径：内容跟墙钟走，成片时长 ≈ 请求时长
+  //    （把 VideoEncoder 藏掉，逼它走兜底路径）
+  {
+    const { exportMp4 } = await import('../src/app/export.js');
+    const savedVE = globalThis.VideoEncoder;
+    const savedVF = globalThis.VideoFrame;
+    globalThis.VideoEncoder = undefined;
+    globalThis.VideoFrame = undefined;
+    const st = defaultState();
+    st.plots = [{ id: 'p1', text: 'sin(x)', text2: '', visible: true }];
+    st.anim.duration = 2;
+    const app = {
+      state: st, compiled: compileAll(st), tok,
+      canvas: { cssW: CSS_W, cssH: CSS_H, frame: null },
+      aspect: () => CSS_H / CSS_W, pause() {}, values: {},
+    };
+    const SEC = 1;
+    const t0 = performance.now();
+    let res = null;
+    let vid = null;
+    const origCreate2 = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = (b) => { vid = b; return origCreate2(b); };
+    try {
+      const ext = await exportMp4(app, { width: 320, fps: 20, duration: SEC });
+      res = { ext, ms: performance.now() - t0 };
+    } catch (e) {
+      res = { err: String((e && e.message) || e), ms: performance.now() - t0 };
+    }
+    URL.createObjectURL = origCreate2;
+    globalThis.VideoEncoder = savedVE;
+    globalThis.VideoFrame = savedVF;
+    if (res.err) {
+      log('（MediaRecorder 兜底路径在本机不可用：' + res.err + '）');
+    } else {
+      check(!!vid && vid.size > 500, 'MediaRecorder 兜底路径产出非空文件', vid ? String(vid.size) : '无产物');
+      // 内容跟墙钟走 → 录制时长 ≈ 请求时长（慢机器上也不该拖成好几倍）
+      check(res.ms < SEC * 1000 * 2.5, '兜底录制的耗时≈请求时长（内容跟墙钟走，不是按帧号慢慢放）',
+        `${Math.round(res.ms)}ms / 请求 ${SEC * 1000}ms`);
+      log(`  （兜底录制：${res.ext}，耗时 ${Math.round(res.ms)}ms，大小 ${vid ? vid.size : 0} 字节）`);
+    }
+  }
+
+  // ⑦ 3D 曲面「没有可画的内容」时必须报错，不能导出一张纯色空图还提示成功
+  {
+    const { exportPng } = await import('../src/app/export.js');
+    const st = defaultState();
+    st.kind = 'surface';
+    st.plots = [{ id: 'p1', text: '', text2: '', visible: true }];
+    const app = {
+      state: st, compiled: compileAll(st), tok,
+      canvas: { cssW: CSS_W, cssH: CSS_H, frame: null },
+      aspect: () => CSS_H / CSS_W, pause() {}, values: {},
+    };
+    let msg = '';
+    try { await exportPng(app, { width: 400 }); } catch (e) { msg = (e && e.message) || String(e); }
+    check(/没有可画的内容/.test(msg), '空的 3D 曲面导出时报错（而不是给一张纯色空图）', msg || '没有抛错');
+  }
+
+  // ⑧ 轨迹拖影：屏幕上的残影层，导出产物里也必须有
+  //    （此前导出只画主画面 —— 开了拖影，导出的 GIF/MP4 却是一条干净的曲线）
+  {
+    const { ExportTrail, trailFadeAlpha } = await import('../src/app/export.js');
+    // 衰减量：60fps 一帧 ≈ 0.075，且随时间单调增
+    const a1 = trailFadeAlpha(100 / 6), a2 = trailFadeAlpha(200 / 6);
+    check(Math.abs(a1 - 0.075) < 1e-3 && a2 > a1 && a1 > 0 && a1 < 1,
+      '拖影衰减量随帧间隔单调增加（60fps 一帧约 7.5%）', `${a1.toFixed(4)} / ${a2.toFixed(4)}`);
+
+    const st = defaultState();
+    st.plots = [{ id: 'p1', text: 'sin(x)', text2: '', visible: true }];
+    st.style.trace = 'fade';
+    const stCompiled = compileAll(st);
+    const stValues = computeValues(st, 0);
+    const lay = exportLayout(stubApp, 800, { even: false });
+    const trail = new ExportTrail(lay);
+    const cv = document.createElement('canvas');
+    cv.width = lay.w; cv.height = lay.h;
+    const cx = cv.getContext('2d');
+    const f = renderExportFrame(cx, lay, st, stValues, stCompiled, tok, { trail, trailDt: 100 / 6 });
+    const px = trail.ctx.getImageData(0, 0, trail.canvas.width, trail.canvas.height).data;
+    let ink = 0;
+    for (let i = 3; i < px.length; i += 4) if (px[i] > 8) ink++;
+    check(ink > 100, '导出侧有拖影层，且本帧的曲线被记了进去', `不透明像素 ${ink}`);
+
+    // 拖影层叠在主画面之上：第二帧的画面里必须同时出现「第一帧的残影」与
+    // 「第二帧的曲线」（只用一帧比是测不出来的：第一帧的残影与当前曲线重合）
+    const st2 = defaultState();
+    st2.plots = [{ id: 'p1', text: 'cos(x)', text2: '', visible: true }];
+    st2.style.trace = 'fade';
+    const stCompiled2 = compileAll(st2);
+    const stValues2 = computeValues(st2, 0);
+    const cv2 = document.createElement('canvas');
+    cv2.width = lay.w; cv2.height = lay.h;
+    renderExportFrame(cv2.getContext('2d'), lay, st2, stValues2, stCompiled2, tok, { trail, trailDt: 100 / 6 });
+    const plain = document.createElement('canvas');
+    plain.width = lay.w; plain.height = lay.h;
+    renderExportFrame(plain.getContext('2d'), lay, st2, stValues2, stCompiled2, tok, {});
+    const withTrail = cv2.getContext('2d').getImageData(0, 0, lay.w, lay.h).data;
+    const noTrail = plain.getContext('2d').getImageData(0, 0, lay.w, lay.h).data;
+    let diffSum = 0, diffN = 0;
+    for (let i = 0; i < withTrail.length; i += 4) {
+      for (let ch = 0; ch < 3; ch++) { diffSum += Math.abs(withTrail[i + ch] - noTrail[i + ch]); diffN++; }
+    }
+    check(diffSum / diffN > 0.05, '第二帧的画面里叠上了上一帧的残影（与不带拖影的画面不同）',
+      `平均差 ${(diffSum / diffN).toFixed(3)}`);
+    check(!f.degenerate, '带拖影的导出帧没有退化');
+  }
+
+  // ⑨ PNG 导出：屏幕上正在显示的残影也要进导出图（所见即所得）
+  {
+    const { exportPng } = await import('../src/app/export.js');
+    const st = defaultState();
+    st.style.trace = 'fade';
+    st.plots = [{ id: 'p1', text: 'sin(x)', text2: '', visible: true }];
+    // 造一块「屏幕残影」：半透明红
+    const scr = document.createElement('canvas');
+    scr.width = CSS_W; scr.height = CSS_H;
+    const sctx = scr.getContext('2d');
+    sctx.fillStyle = 'rgba(255,0,0,0.6)';
+    sctx.fillRect(0, 0, CSS_W, CSS_H);
+    const app = {
+      state: st, compiled: compileAll(st), tok,
+      canvas: { cssW: CSS_W, cssH: CSS_H, frame: null, trail: scr },
+      aspect: () => CSS_H / CSS_W, pause() {}, values: {},
+    };
+    let blob = null;
+    const origCreate = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = (b) => { blob = b; return origCreate(b); };
+    // 宽度必须不小于屏幕的一半：更窄时导出走「半尺寸虚拟窗口」排版，
+    // 屏幕残影搬过去会与新画的曲线错位（那时不搬，见 export.js 的 layout.virtual）
+    await exportPng(app, { width: 1000 });
+    URL.createObjectURL = origCreate;
+    let red = 0;
+    if (blob) {
+      const bmp = await createImageBitmap(blob);
+      const dc = document.createElement('canvas');
+      dc.width = bmp.width; dc.height = bmp.height;
+      const dctx = dc.getContext('2d');
+      dctx.drawImage(bmp, 0, 0);
+      const d = dctx.getImageData(0, 0, dc.width, dc.height).data;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 150 && d[i + 1] < 120) red++;
+    }
+    check(red > 500, 'PNG 导出把屏幕上的残影一起导进去了（所见即所得）', `红色像素 ${red}`);
+
+    // 虚拟窗口（导出宽度不到屏幕一半）下不搬残影：搬过去会错位，
+    // 与其给一张「残影歪在一边」的图，不如只给干净的曲线
+    let blob2 = null;
+    URL.createObjectURL = (b) => { blob2 = b; return origCreate(b); };
+    await exportPng(app, { width: 400 });
+    URL.createObjectURL = origCreate;
+    let red2 = 0;
+    if (blob2) {
+      const bmp = await createImageBitmap(blob2);
+      const dc = document.createElement('canvas');
+      dc.width = bmp.width; dc.height = bmp.height;
+      const dctx = dc.getContext('2d');
+      dctx.drawImage(bmp, 0, 0);
+      const d = dctx.getImageData(0, 0, dc.width, dc.height).data;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 150 && d[i + 1] < 120) red2++;
+    }
+    check(red2 === 0, '虚拟窗口（宽度不到屏幕一半）不搬屏幕残影（避免错位）', `红色像素 ${red2}`);
+  }
+} catch (e) {
+  failed++;
+  log('FAIL  运行出错: ' + (e && e.stack || e));
+}
+log(`RESULT: ${failed ? 'FAIL' : 'PASS'}（${failed} 项失败）`);
+</script>
+</body></html>

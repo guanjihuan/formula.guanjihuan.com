@@ -1,0 +1,694 @@
+/* 主题变量与 tokens() 保持一致的色板（dataviz 校验）
+   层级（z-index）约定——新增浮层请落在自己的区间里，别跨层打架：
+     1   相邻控件借位（.btn.seg.active 压住相邻按钮的共享边框）
+     3   画布内部装饰（#empty-state 覆盖在绘图区上）
+     4   画布内提示（#error-strip）
+     5   应用框架（#topbar；滚动面板永远压不住它）
+     6   跟随鼠标的浮层（.tooltip；必须浮在 error-strip 上）
+     50  模态框（.modal，含 Esc/遮罩关闭逻辑）
+     100 toast（任何模态之上也要看得见）                                   */
+/* 默认（无 data-theme 或 light）＝浅色；深色在 [data-theme="dark"] 覆盖 */
+:root {
+  color-scheme: light; /* 让原生控件（滚动条/勾选框/下拉）跟随主题 */
+  --page: #f9f9f7; --surface: #fcfcfb; --panel: #ffffff;
+  --text: #0b0b0b; --text2: #52514e;
+  /* 浅色下 #898781 对白底只有 3.6:1，小字号说明文字不达 AA；压深到 5:1。
+     再压一档到 #6b6a64：说明文字不只印在白底上，还印在 accent-soft 的
+     淡蓝底上（参数横幅、动画中的参数卡）——合成底 ≈ #e5effa，
+     #71706a 在上面只有 4.29:1，差一点点够不着 AA 的 4.5。 */
+  --muted: #6b6a64;
+  --border: rgba(11, 11, 11, 0.12); --border-soft: rgba(11, 11, 11, 0.07);
+  --accent: #2a78d6; --accent-soft: rgba(42, 120, 214, 0.12);
+  /* 对比度分档：--accent 直接作小字只有 ~4.3:1（AA 需 4.5）——文本用加深档；
+     色块填充上的白字同理需要压深底。比例见 tests/regression.test.mjs §53 的锁。 */
+  --accent-text: #1f5fb8; --accent-fill: #1f5fb8; --danger-fill: #c62f2a;
+  /* #e34948 配白字/白底都只有 ~3.9:1；浅色下用深一档的红（深色块里恢复原值） */
+  --danger: #c62f2a; --ok: #1baf7a;
+  --shadow: 0 8px 30px rgba(11, 11, 11, 0.14);
+  --shadow-sm: 0 1px 2px rgba(11, 11, 11, .08);
+  /* 主色光晕主题化：硬编码浅色 accent 的光晕在深色块里会对不上 #3987e5 */
+  --accent-glow: rgba(42, 120, 214, .3);
+  --radius: 10px;
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface: #1a1a19; --panel: #141413;
+  --text: #ffffff; --text2: #c3c2b7; --muted: #9a9992; /* 深底上 6.4:1（accent-soft 合成底上 5.3:1），达标 */
+  --border: rgba(255, 255, 255, 0.12); --border-soft: rgba(255, 255, 255, 0.07);
+  --accent: #3987e5; --accent-soft: rgba(57, 135, 229, 0.16);
+  /* 深底上文字要提亮（#3987e5 在深底仅 4.3:1），填充要压深（白字在其上仅 ~3.9:1） */
+  --accent-text: #79adf2; --accent-fill: #2f6cc4; --danger-fill: #bd3f3a;
+  --danger: #e34948; /* 深底上 4.9:1，反而比压深更亮才够对比 */
+  --shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .5);
+  --accent-glow: rgba(57, 135, 229, .35);
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--page); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  display: flex; flex-direction: column; overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+.mono, output { font-variant-numeric: tabular-nums; }
+
+/* 仅供读屏器使用的文本 */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* hidden 属性必须胜过任何 display 规则（如 .grid2 / .export-progress） */
+[hidden] { display: none !important; }
+
+/* 统一的键盘焦点样式：鼠标点击不出现，键盘导航清晰可见 */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+/* ---------- 顶栏 ---------- */
+#topbar {
+  display: flex; align-items: center; gap: 14px;
+  padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  /* position: relative 不能省：z-index 只对定位过的元素生效，
+     静态元素上的 z-index 是一句空话 —— 层级表里「5 应用框架（#topbar）」这条约定
+     此前靠「顶栏恰好排在 DOM 前面」才碰巧成立 */
+  flex: 0 0 auto; position: relative; z-index: 5;
+}
+.brand { display: flex; align-items: center; gap: 8px; color: var(--accent-text); font-weight: 650; white-space: nowrap; text-decoration: none; }
+.brand:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.brand-name { font-size: 15px; }
+.brand-logo { width: 22px; height: 22px; border-radius: 5px; object-fit: cover; display: block; flex: none; }
+#kind-picker { position: relative; display: flex; align-items: center; gap: 6px; margin: 0 auto; }
+#kind-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.kind-tab {
+  border: 1px solid var(--border); background: transparent; color: var(--text2);
+  padding: 5px 12px; border-radius: 999px; cursor: pointer; font-size: 13px; white-space: nowrap;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+.kind-tab:hover { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+.kind-tab.active { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; box-shadow: 0 1px 3px var(--accent-glow); }
+/* 「推荐」标记：这条公式还有一种更贴切的读法，但当前视图还画得出来 */
+.kind-tab.rec { border-color: var(--accent); color: var(--accent-text); }
+.kind-tab.rec::after { content: ' ★'; font-size: 10px; vertical-align: 1px; }
+.kind-more-btn { white-space: nowrap; color: var(--text2); }
+.kind-more-btn[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); }
+/* 「更多视图」下拉：把当前公式画不出的那几种收在这里（仍可强制选用） */
+.kind-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 6;
+  min-width: 176px; padding: 4px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.kind-menu .km-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  border: 0; background: transparent; color: var(--text); text-align: left;
+  padding: 6px 9px; border-radius: 7px; cursor: pointer; font-size: 13px;
+}
+.kind-menu .km-item:hover { background: var(--accent-soft); color: var(--accent-text); }
+.kind-menu .km-item[aria-checked="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.kind-menu .km-mark { margin-left: auto; font-size: 11px; color: var(--muted); }
+.kind-menu .km-item[aria-checked="true"] .km-mark { color: var(--accent-text); }
+.top-actions { display: flex; gap: 6px; align-items: center; }
+
+/* ---------- 按钮 ---------- */
+.btn {
+  border: 1px solid var(--border); background: var(--panel); color: var(--text);
+  padding: 6px 13px; border-radius: 8px; cursor: pointer; font-size: 13px;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease, transform .06s ease;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent-text); }
+.btn:active { transform: translateY(1px); }
+.btn.ghost { background: transparent; }
+.btn.ghost:hover { background: var(--accent-soft); }
+.btn.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; font-weight: 600; box-shadow: var(--shadow-sm); }
+.btn.primary:hover { color: #fff; filter: brightness(1.08); }
+.btn.small { padding: 3px 9px; font-size: 12px; }
+.btn.icon-btn { padding: 6px 10px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
+.btn.play {
+  width: 38px; height: 36px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 9px;
+}
+/* 图标用 SVG（而非 ▶ / ▮▮ 字符）：字符会随字体变形、基线不齐，看着扁；
+   改成 SVG 后三角与竖条各自居中、按同一视觉尺寸绘制。 */
+.btn.play svg { display: block; width: 16px; height: 16px; }
+.btn.play .ico-pause { display: none; }
+.btn.play.playing .ico-play { display: none; }
+.btn.play.playing .ico-pause { display: block; }
+.btn.play.playing { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn:disabled:hover { border-color: var(--border); color: var(--text); }
+.btn.seg { border-radius: 0; margin-left: -1px; }
+.btn.seg:first-child { border-radius: 8px 0 0 8px; }
+.btn.seg:last-child { border-radius: 0 8px 8px 0; }
+.btn.seg.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); z-index: 1; }
+
+/* ---------- 布局 ---------- */
+#layout { flex: 1; display: flex; min-height: 0; }
+#sidebar {
+  width: 332px; flex: 0 0 auto; background: var(--panel); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; min-height: 0;
+}
+#tab-strip { display: flex; border-bottom: 1px solid var(--border-soft); flex: 0 0 auto; }
+.side-tab {
+  flex: 1; padding: 9px 0; border: 0; background: transparent; color: var(--text2);
+  cursor: pointer; font-size: 13px; border-bottom: 2px solid transparent;
+  transition: color .14s ease, background-color .14s ease, border-color .14s ease;
+}
+.side-tab:hover { color: var(--text); background: var(--border-soft); }
+.side-tab.active { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
+.side-panel { overflow-y: auto; padding: 12px; flex: 1; min-height: 0; }
+
+#stage { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; background: var(--surface); }
+/* 收起侧栏：把宽度让给绘图区（画布尺寸由 ResizeObserver 自动跟上） */
+body.sidebar-collapsed #sidebar { display: none; }
+#plot-wrap { flex: 1; position: relative; min-height: 0; }
+#plot-wrap canvas { position: absolute; inset: 0; display: block; }
+#plot-wrap canvas.cv-trail, #plot-wrap canvas.cv-overlay { pointer-events: none; }
+#plot-wrap canvas.cv-main { cursor: crosshair; touch-action: none; /* 单指拖动=平移画布，禁掉浏览器手势 */ }
+
+/* ---------- 空状态 ---------- */
+#empty-state {
+  position: absolute; inset: 0; z-index: 3;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; text-align: center; padding: 24px; color: var(--muted);
+  pointer-events: none;
+}
+#empty-state .es-icon { color: var(--accent); opacity: .8; margin-bottom: 6px; }
+#empty-state .es-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--text2); }
+#empty-state .es-sub { margin: 0; font-size: 13px; max-width: 380px; line-height: 1.6; }
+#empty-state .es-sub code {
+  background: var(--border-soft); border-radius: 4px; padding: 1px 5px;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: var(--text2);
+}
+#empty-state .es-actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; justify-content: center; pointer-events: auto; }
+#empty-state .es-actions .btn { background: var(--panel); }
+
+/* ---------- 公式列表 ---------- */
+.plot-item { border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 10px; margin-bottom: 10px; background: var(--surface); transition: border-color .14s ease, box-shadow .14s ease; }
+.plot-item:hover { border-color: var(--border); }
+.plot-item.invalid { border-color: var(--danger); }
+.plot-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.swatch { width: 14px; height: 14px; padding: 0; border-radius: 50%; flex: 0 0 auto; border: 1px solid var(--border); cursor: pointer; }
+.plot-title { font-size: 12px; color: var(--muted); flex: 1; }
+.mode-badge { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); }
+.plot-tools { display: flex; gap: 4px; }
+.plot-tools button { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 4px; border-radius: 5px; }
+/* 图标按钮里放的是内联 SVG（眼睛/复制）：让它们在按钮内居中，避免基线错位 */
+.plot-tools button { display: inline-flex; align-items: center; justify-content: center; }
+.plot-tools .vis.off { opacity: .3; }
+.plot-tools button:hover { color: var(--text); background: var(--border-soft); }
+.plot-tools button:disabled { opacity: .35; cursor: default; } /* 只剩一条曲线时的 ✕ */
+/* 「粘回」：两个字，比图标按钮宽一点，样式上与图标按钮同族 */
+.plot-tools .back { font-size: 11px; padding: 2px 5px; letter-spacing: .02em; }
+.f-input {
+  width: 100%; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+  color: var(--text); padding: 7px 9px; font: 13.5px/1.45 ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+  resize: vertical; min-height: 34px;
+}
+.f-input:focus { border-color: var(--accent); }
+/* 键盘焦点指示不能比全局 :focus-visible 弱：曾用 12% 透明蓝晕替代 outline，
+   在白底上合成对比只有 1.16:1，键盘用户找不到焦点。改成实线 outline +
+   柔光晕叠加（晕只是装饰，识别靠 outline） */
+.f-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; box-shadow: 0 0 0 3px var(--accent-soft); }
+.f-prefix { display: flex; align-items: baseline; gap: 6px; margin: 6px 0 2px; }
+.f-prefix span { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.f-preview { min-height: 22px; padding: 4px 2px 0; color: var(--text); overflow-x: auto; font-size: 15px; }
+.f-preview .katex { font-size: 1.05em; }
+.f-error { color: var(--danger); font-size: 12px; margin-top: 4px; line-height: 1.4; }
+.f-error .hint { color: var(--muted); }
+
+/* ---------- 符号键盘 ---------- */
+#keypad-box { margin-top: 4px; border-top: 1px solid var(--border-soft); padding-top: 8px; }
+#keypad-box summary { cursor: pointer; color: var(--text2); font-size: 13px; user-select: none; }
+#keypad { display: flex; flex-wrap: wrap; gap: 5px; padding-top: 8px; }
+/* 键位上百个，滚动时得知道自己在哪一组：组名吸顶。
+   背景要跟侧栏一致，否则键从底下透出来 */
+#keypad .kp-group {
+  width: 100%; font-size: 11px; color: var(--muted); margin-top: 4px;
+  position: sticky; top: 0; z-index: 1; background: var(--panel); padding: 3px 0;
+}
+.kp {
+  min-width: 34px; padding: 4px 6px; font-size: 13px; text-align: center;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--panel); cursor: pointer; color: var(--text);
+  transition: background-color .12s ease, border-color .12s ease, transform .08s ease;
+}
+.kp:hover { border-color: var(--accent); background: var(--accent-soft); }
+.kp:active { transform: translateY(1px); }
+.kp .katex { font-size: 0.95em; }
+
+/* ---------- 参数面板 ---------- */
+/* 工具条（筛选 + 批量动作）吸顶：参数最多 48 个，滚到一半时仍能筛选/批量操作 */
+#param-toolbar {
+  position: sticky; top: 0; z-index: 2;
+  background: var(--panel); padding: 8px 0; margin-bottom: 4px;
+  border-bottom: 1px solid var(--border-soft);
+}
+#param-toolbar .field { margin-bottom: 6px; }
+/* 筛选框竖排后吸顶条更矮：批量按钮行紧随其后 */
+#param-toolbar .field-col { margin-bottom: 8px; }
+#param-toolbar .row-btns { margin: 0; flex-wrap: wrap; gap: 6px; }
+#param-toolbar .btn.small { flex: 0 0 auto; }
+.param-item { border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 9px 10px; margin-bottom: 9px; background: var(--surface); transition: border-color .14s ease, background-color .14s ease; }
+.param-item.animating { border-color: var(--accent); background: var(--accent-soft); }
+.p-row { display: flex; align-items: center; gap: 8px; }
+.p-name { font-weight: 650; min-width: 40px; }
+.p-name .katex { font-size: 1em; }
+/* 读数 = 公式此刻用到的值，放在滑块右边：拖动时数字就在手指旁边 */
+.p-val { margin-left: auto; color: var(--text2); min-width: 46px; text-align: right; flex: 0 0 auto; }
+/* 没开动画时读数与数值框是同一个数，留着两个一模一样的数字只会让人
+   以为面板出错。整块拿掉：滑块因此能占满整行（拖动区更宽）。 */
+.param-item:not(.animating) .p-val { display: none; }
+/* 滑块独占一行：原来它和名称、读数、两个图标按钮挤在一行里，
+   只剩 130px 宽，拖动精度不够 */
+.p-slider-row { margin-top: 8px; }
+.p-slider { flex: 1 1 auto; min-width: 0; width: 100%; }
+.p-second { margin-top: 8px; flex-wrap: wrap; row-gap: 6px; }
+/* 「动画 / 相位」这类两字标签不能被挤成竖排 */
+.p-row label, .anim-lbl { white-space: nowrap; }
+.p-num { width: 84px; flex: 0 0 auto; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); padding: 3px 6px; font-size: 12px; }
+/* 相位滑块：不跟着拉满整行（0~0.99 的相位，140px 足够细了），
+   多出来的横向空间留给下一张卡片，不至于让这一行显得空 */
+.p-phase { flex: 0 1 140px; min-width: 70px; width: auto; }
+.anim-lbl { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.param-banner { font-size: 12px; color: var(--muted); margin-bottom: 10px; background: var(--accent-soft); border-radius: 7px; padding: 6px 9px; }
+.p-adv label { font-size: 11px; color: var(--muted); }
+.p-adv { display: none; margin-top: 8px; gap: 6px 14px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }
+/* label 与控件绑成一组：flex-wrap 拆行时不许把标签单独留在上一行 */
+.p-adv-grp { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.param-item.open .p-adv { display: flex; }
+.p-adv input[type="number"] { width: 68px; padding: 3px 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); }
+/* ⚙ / ↺ 两个小按钮：字形偏小（11px 的 ⚙ 几乎看不清），放大一档并给个
+   最小点击面积；它们挤在数值框右边，不能被 flex 压扁 */
+.p-toggle { color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1; border: 0; background: none; padding: 4px 5px; border-radius: 6px; flex: 0 0 auto; }
+.p-toggle:hover { color: var(--text); background: var(--border-soft); }
+/* 当前公式没再用到的参数：保留滑块（设置不丢），但标出来避免误以为它在影响曲线 */
+.p-unused { display: none; font-size: 10px; color: var(--muted); border: 1px solid var(--border-soft); border-radius: 999px; padding: 0 6px; line-height: 16px; }
+/* 「未用」卡片：不用 opacity 压整张卡（那会把卡里的文字一起压到 2.5:1，
+   读屏与低视力用户都看不清）——只把参数名调成次要色，徽标保持正常对比度。 */
+.param-item.unused .p-name { color: var(--muted); }
+.param-item.unused .p-unused { display: inline-block; }
+input[type="checkbox"] { accent-color: var(--accent); }
+input[type="range"] { accent-color: var(--accent); }
+
+/* ---------- 表单 ---------- */
+.field { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.field label { flex: 0 0 auto; color: var(--text2); font-size: 13px; min-width: 64px; }
+.field input[type="range"] { flex: 1; }
+.field input[type="number"], .field input[type="text"], .field select {
+  flex: 1; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); padding: 5px 7px; min-width: 0;
+}
+/* 滑块行的读数（时长 / 线宽 / 网格密度…）：固定最小宽、右对齐、挂在滑块之后。
+   数字随拖动变宽时只占用自己右端的预留位，不会把滑块左端推来推去。
+   min-width 取最长常见读数（「60.0 秒」「2.2」「1440」）的宽度。 */
+.range-out { flex: 0 0 auto; min-width: 52px; text-align: right; color: var(--muted); font-size: 12px; }
+/* 竖排变体（label 在上、控件占满整行）：与 .grid2 .field 同一结构。
+   参数筛选框用：横排时 64px 标签 + gap 吃掉 ~72px，输入框太窄 */
+.field-col { flex-direction: column; align-items: stretch; gap: 3px; }
+.field-col label { min-width: 0; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+.grid2 .field { flex-direction: column; align-items: stretch; gap: 3px; min-width: 0; margin-bottom: 4px; }
+.grid2 .field label { min-width: 0; font-size: 12px; }
+.checks { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 12px; font-size: 13px; color: var(--text2); }
+.checks label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.group-title { font-size: 12px; color: var(--muted); text-transform: none; margin: 14px 0 8px; font-weight: 650; }
+.row-btns { display: flex; gap: 8px; margin: 8px 0; }
+.row-btns.right { justify-content: flex-end; }
+.hint { color: var(--muted); font-size: 12px; line-height: 1.55; margin: 8px 0; }
+/* 折叠说明（参数页）：标题常驻可点开，正文默认收起 */
+.hint-details { margin: 4px 0 8px; }
+.hint-details > summary { cursor: pointer; color: var(--text2); font-size: 12px; user-select: none; }
+.hint-details > summary:hover { color: var(--accent-text); }
+.hint-details[open] > summary { margin-bottom: 2px; }
+
+/* ---------- 时间轴 ---------- */
+#anim-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--border); background: var(--panel); flex: 0 0 auto; }
+#timeline { flex: 1; }
+#time-read { color: var(--muted); font-size: 12px; min-width: 52px; text-align: right; }
+
+/* ---------- 错误条 ---------- */
+#error-strip {
+  position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%);
+  background: var(--danger-fill); color: #fff; padding: 7px 16px; border-radius: 9px;
+  font-size: 13px; max-width: 82%; box-shadow: var(--shadow); z-index: 4;
+}
+
+/* ---------- 悬浮提示 ---------- */
+.tooltip {
+  position: absolute; pointer-events: none; z-index: 6;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 9px; font-size: 12px; box-shadow: var(--shadow); color: var(--text2);
+  max-width: 260px; line-height: 1.5;
+}
+.tooltip .t-row { display: flex; align-items: center; gap: 6px; }
+.tooltip .t-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+.tooltip .t-x { color: var(--muted); margin-bottom: 2px; }
+
+/* ---------- 弹层 ---------- */
+.modal {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.42); z-index: 50;
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+  animation: modal-fade .16s ease-out;
+}
+.modal-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+  width: 460px; max-width: 100%; max-height: 86vh; overflow-y: auto; padding: 16px 18px; box-shadow: var(--shadow);
+  animation: modal-rise .18s cubic-bezier(.2, .8, .3, 1);
+}
+.modal-card.wide { width: 860px; }
+/* 应用内确认框（confirmDialog）：比通用卡片窄一档，一句话撑不满 460px */
+.modal-card.confirm-card { width: 380px; }
+.confirm-msg { line-height: 1.6; }
+.confirm-main { color: var(--text); }
+.confirm-sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.confirm-btns { margin-bottom: 2px; }
+/* 破坏性动作的确认键：主键样式但底色走 danger（两主题的对比度已由 §53 锁定） */
+.btn.danger { background: var(--danger-fill); border-color: var(--danger-fill); color: #fff; }
+.btn.danger:hover { color: #fff; filter: brightness(1.08); }
+@keyframes modal-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes modal-rise { from { opacity: 0; transform: translateY(10px) scale(.985); } to { opacity: 1; transform: none; } }
+.modal-head { display: flex; align-items: center; margin-bottom: 10px; }
+.modal-head h3 { margin: 0; font-size: 16px; flex: 1; }
+.modal-x { border: 0; background: none; font-size: 15px; color: var(--muted); cursor: pointer; padding: 4px 8px; border-radius: 6px; }
+.modal-x:hover { color: var(--text); background: var(--border-soft); }
+
+/* 帮助弹层的标题栏吸顶：内容有 1300+ px，滚到一半标题和 ✕ 都没了 ——
+   窄屏没有 Esc 键可按，✕ 滚出去就得一路滚回去才能关。
+   负外边距把吸顶条撑到卡片内边距之外（否则两侧会漏出正文），
+   底色与卡片一致，滚动时正文从它下面划过去。 */
+#modal-help .modal-head {
+  position: sticky; top: -16px; z-index: 3;
+  background: var(--panel);
+  margin: -16px -18px 10px; padding: 13px 18px 11px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* 预设卡片：弹层里（宽卡 230px 起）与侧栏页签里（约 280px 面板 → 单列窄卡）都要放得下。
+   网格里的组标题 / 分类行是正常流元素：grid-auto-flow 让它们各占一行横跨整行 */
+#preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+/* 这几行跨满整列：grid item 默认 min-width:auto，会被内容顶宽 —— 窄面板里
+   chips 换行后仍把整行撑出容器（右侧被切掉）。min-width:0 让它能收缩，
+   chips 才会真的按容器宽度换行 */
+#preset-grid > .preset-cats, #preset-grid > .preset-kinds, #preset-grid > .preset-group-title, #preset-grid > .preset-sort-row { grid-column: 1 / -1; min-width: 0; }
+#preset-grid > .preset-group-title { margin: 4px 0 0; }
+/* 组标题吸顶：280+ 张卡片要滚很久，滚到一半也得知道自己在哪一组。
+   侧栏 .side-panel 才是滚动容器，sticky 认它。
+   top 要让开吸顶的搜索行（下面 .preset-search-row 高约 30px），
+   否则组标题会盖在搜索框上，两行叠在一起 */
+.preset-group-title {
+  position: sticky; top: 36px; z-index: 2;
+  background: var(--panel); padding: 6px 0 4px;
+  box-shadow: 0 1px 0 var(--border-soft);
+}
+/* minmax(0,1fr) 而不是 1fr：1fr 的自动最小尺寸是内容的 min-width，
+   KaTeX 公式一长（min-content ~330px）就把整列撑宽，chips 行跟着被切掉右边。
+   minmax(0,1fr) 把列宽交回容器，chips 才按面板宽换行 */
+#tab-presets #preset-grid { grid-template-columns: minmax(0, 1fr); }
+/* 侧栏里改成普通块级流：sticky 的包含块是 grid 的话，组标题只能在自己的
+   那一行里挪（行高就等于标题高），吸不住 —— 块级流里它能一路吸在顶部 */
+#tab-presets #preset-grid { display: block; }
+#tab-presets #preset-grid > .preset-card { min-width: 0; margin-bottom: 8px; }
+#tab-presets #preset-grid > .preset-group-title { margin: 10px 0 6px; }
+/* 公式不再被裁掉。
+   原来侧栏给 .pc-tex 限了 40px 高 + overflow:hidden：KaTeX 的行内公式
+   （\frac、\sqrt、cases 环境）画得比行盒高，超出的部分被切掉 ——
+   「中心极限定理」这种 4 行 cases 的预设只看得见前两行，等于公式给错了。
+   改成 display:inline-block 的 .katex：行盒跟着公式的真实高度走，
+   卡片自然长高，公式完整可读（实测 283 张里 145 张原本被切）。
+   max-height 一并放开 —— 限高正是裁切的来源。
+   底部再留 8px：KaTeX 的字形盒比行盒深约 5px（下标、降部），
+   差这么一点会被 overflow:hidden 削掉一截（实测 122 张）；
+   两行 cases 的盒子更深，留 4px 还差 2px（preset-tex 自检卡在这）。 */
+#tab-presets .preset-card .pc-tex { max-height: none; overflow: hidden; padding-bottom: 8px; }
+#tab-presets .preset-card .pc-tex .katex { display: inline-block; vertical-align: middle; }
+/* 顶部一行：搜索框 + 排序下拉。合成一行省高度 —— 侧栏窄，筛选区每多一行
+   就把卡片往下推一屏（280+ 张卡片本来就长得要滚）。
+   这一行吸顶：卡片很长，滚下去以后还能直接改搜索词 */
+.preset-search-row {
+  gap: 6px; position: sticky; top: -12px; z-index: 3;
+  background: var(--panel);
+  /* 负外边距顶到侧栏面板的内边距上：sticky 的可见范围是滚动容器去掉内边距
+     之后的那一块，不顶出去的话，吸顶时会有一条 12px 的缝，
+     卡片从缝里露出来（看着像渲染坏了） */
+  margin: -12px -12px 6px; padding: 12px 12px 6px;
+}
+.preset-search {
+  flex: 1 1 auto; min-width: 0;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text);
+  font-size: 12px; line-height: 1.5; padding: 5px 9px;
+  transition: border-color .12s;
+}
+.preset-search::placeholder { color: var(--muted); }
+.preset-search:hover { border-color: var(--accent); }
+.preset-search:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+/* 筛选行：chips 可换行（窄面板），aria-pressed= true 的高亮与 .btn.seg.active 同色 */
+.preset-cats { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 2px; }
+/* chips 用短名（short）：15 个长名要占五行，短名压到三行 */
+/* #preset-grid 提高一级特异性：.btn.small 的 padding/font-size 同为
+   0,2,0，比 .preset-cat 高一级 —— 不加 # 前缀，这里的紧凑样式根本压不住它 */
+#preset-grid .preset-cat { font-size: 11px; padding: 2px 6px; }
+.preset-cat[aria-pressed="true"], .preset-kind-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+/* 坐标系筛选行：与分类筛选叠加；前面的「坐标系」二字是行内说明，不参与选中态 */
+.preset-kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 4px; font-size: 12px; color: var(--muted); }
+/* 坐标系这一行要挤进一行（5 个 chip 的合计宽度刚好超过面板宽 300px，
+   折行后末尾孤零零挂一个「3D 29」——看起来像排错了） */
+#preset-grid .preset-kind-chip { font-size: 11px; padding: 2px 5px; }
+/* chips 上的数量：跟着另一行的筛选实时变（分面计数） */
+/* 计数数字不再靠 opacity 压暗：
+   accent-soft 底上的 accent-text 本来就有 5.3:1（浅色）/ 6.6:1（深色），
+   乘上 .65 的透明度后只剩 2.8:1 / 1.8:1 —— 10px 的小字远够不着 AA 的 4.5。
+   「次要信息」的层级改用字号与字重表达，不用透明度压对比度。 */
+#preset-grid .preset-chip-count {
+  margin-left: 2px; font-size: 10px; font-variant-numeric: tabular-nums;
+}
+/* 排序行：与 chips 同行右侧（窄面板时换行），只影响组内卡片的先后。
+   min-width:0 是必须的：行是 grid item，默认 min-width:auto 会让它按
+   select 的固有宽度撑开，比侧栏还宽（原来右侧的下拉箭头被裁掉）。 */
+.preset-sort-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.preset-sort-label { flex: none; }
+/* 自己画外观：原生 select 在暗色面板上是系统灰控件，字号也不一致。
+   appearance:none 之后右侧要留出箭头的位置（padding-right），否则字压箭头。
+   宽度跟着内容走（不撑满整行）：两个选项文字都短，撑满会像一条输入框。 */
+.preset-sort {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  appearance: none; -webkit-appearance: none;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); color: var(--text);
+  font-size: 12px; line-height: 1.5; padding: 4px 24px 4px 9px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.6 4.6 L6 8 L9.4 4.6' fill='none' stroke='%238a8a8a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 7px center; background-size: 12px 12px;
+  cursor: pointer; transition: border-color .12s, background-color .12s;
+}
+.preset-sort:hover { border-color: var(--accent); }
+.preset-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.preset-sort option { background: var(--panel); color: var(--text); }
+/* 卡片：标题与坐标系角标同一行（以前角标独占一行，280 张卡片滚下来
+   全是重复的「直角坐标」），公式紧跟其后，卡片高度省下约五分之一 */
+.preset-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; cursor: pointer; background: var(--surface);
+  transition: border-color .12s, transform .12s;
+}
+.preset-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.preset-card .pc-head { display: flex; align-items: baseline; gap: 8px; }
+.preset-card .pc-title { font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preset-card .pc-kind {
+  flex: none; margin-left: auto; font-size: 10px; color: var(--muted);
+  border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; line-height: 16px;
+}
+/* 公式区的高度上限：单行公式 52px 够用，但 cases（分段函数）的 KaTeX 是一整块
+   两行高的盒子 —— 上限卡在 52px 时，卡片里的公式会被裁掉半截
+   （「sin(ax)/(ax) 那条 sinc」这类预设：自检 preset-tex 就是查这件事）。
+   放到 96px：两行 cases 完整显示，三行以上的长公式仍会被裁（那是刻意的：
+   卡片要保持大致等高，不能让一条公式把整行撑开）。 */
+.preset-card .pc-tex { font-size: 13px; color: var(--text2); margin-top: 4px; overflow: hidden; max-height: 96px; }
+/* 组标题右侧的条数：翻长列表时一眼看出这一组有多大 */
+.preset-group-count { margin-left: 6px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* 一条都没匹配上时的提示 */
+.preset-empty { font-size: 12px; color: var(--muted); padding: 10px 2px; }
+
+.export-tabs { display: flex; margin-bottom: 14px; }
+#export-body .field select { flex: 1; }
+.export-progress { margin-top: 10px; display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+.export-progress .bar { flex: 1; height: 6px; border-radius: 3px; background: var(--border-soft); overflow: hidden; }
+.export-progress .fill { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+
+#help-body { font-size: 13.5px; color: var(--text2); line-height: 1.6; }
+#help-body h4 {
+  color: var(--text); margin: 0 0 8px; font-size: 14px;
+  display: flex; align-items: center; gap: 8px;
+}
+/* 用 CSS 方块代替 emoji 做小标题标记，避免系统缺字体时出现方块 */
+#help-body h4::before {
+  content: ""; width: 7px; height: 7px; border-radius: 2px;
+  background: var(--accent); flex: 0 0 auto;
+}
+#help-body code, #help-body kbd {
+  background: var(--border-soft); border-radius: 4px; padding: 1px 5px;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: var(--text);
+}
+kbd { font-family: ui-monospace, Menlo, Consolas, monospace; }
+/* 表格：只留横向分隔线，不画网格 —— 网格线在窄卡片里太碎 */
+#help-body table { border-collapse: collapse; margin: 0 0 8px; width: 100%; max-width: 100%; }
+#help-body td, #help-body th { padding: 5px 8px; font-size: 12.5px; text-align: left; vertical-align: top; }
+#help-body td { border-bottom: 1px solid var(--border-soft); }
+#help-body tbody tr:last-child td { border-bottom: 0; }
+/* 示例代码列不许撑爆表格：长 LaTeX 一行代码把「说明」列挤成细条 */
+#help-body td code { overflow-wrap: anywhere; word-break: break-all; }
+#help-body th {
+  background: var(--surface); color: var(--text); font-weight: 600;
+  border-bottom: 1px solid var(--border);
+}
+/* 弹层里唯一的链接（开发者署名）：默认浏览器蓝在深浅两套主题下都不搭，
+   沿用 accent-text（对比度已按小字校过），下划线给足「可点」的暗示 */
+#help-body a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
+#help-body a:hover { color: var(--accent); }
+
+/* 开头一句导语：把「这东西怎么用」压成一行，先给结论后给细节 */
+.help-lead { margin: 0 0 12px; color: var(--text2); font-size: 13.5px; }
+
+/* 快速上手：编号步骤条（宽屏 2×2，窄屏单列） */
+.help-steps {
+  list-style: none; margin: 0 0 8px; padding: 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.help-step {
+  display: flex; align-items: flex-start; gap: 9px;
+  background: var(--page); border: 1px solid var(--border); border-radius: 9px;
+  padding: 9px 12px;
+}
+.help-step p { margin: 0; line-height: 1.55; color: var(--text2); }
+.help-step p strong { color: var(--text); font-weight: 650; margin-right: 6px; }
+.help-step-no {
+  flex: 0 0 auto; width: 19px; height: 19px; border-radius: 50%;
+  background: var(--accent-fill); color: #fff;
+  font-size: 11.5px; font-weight: 650; line-height: 19px; text-align: center;
+  margin-top: 1px;
+}
+/* 步骤条下的一句补充（例题入口） */
+.help-tip { margin: 0 0 14px; color: var(--muted); font-size: 12.5px; }
+
+/* 正文分块：宽屏两列卡片，窄屏单列。
+   用多列（columns）而不是 grid：卡片高低差很大，grid 会让同一行等高，
+   矮卡片底下留一大块空白 —— 多列会自然把它们顺下来填满。
+   break-inside:avoid + inline-block 是让一张卡片不被列切成两半的关键 */
+.help-cols { columns: 2; column-gap: 10px; margin: 0 0 10px; }
+.help-cols > .help-card {
+  break-inside: avoid; -webkit-column-break-inside: avoid;
+  display: inline-block; width: 100%; margin: 0 0 10px;
+}
+/* 子卡片底色用 --page：浅色下 --surface(#fcfcfb) 与弹层底 --panel(#fff) 几乎同色，
+   卡片只剩一条 7% 透明度的边线，像没画出来；--page 与两套主题的弹层底都差得开 */
+.help-card {
+  background: var(--page); border: 1px solid var(--border);
+  border-radius: 12px; padding: 12px 14px;
+}
+.help-card p { margin: 0 0 8px; line-height: 1.65; }
+.help-card p:last-child { margin-bottom: 0; }
+.help-card strong { color: var(--text); font-weight: 650; }
+
+/* 写法示例：不用表格 —— 三列表格在窄卡片里会把长 LaTeX 挤成碎条。
+   改成「标签 + 代码块 + 说明」三行，代码独占一行好读也好断行 */
+.help-syntax { margin: 0 0 10px; }
+.help-syntax .hs-tag {
+  margin: 0 0 4px; font-size: 12px; color: var(--muted); font-weight: 600;
+}
+.help-syntax .hs-code {
+  margin: 0; background: var(--surface); border: 1px solid var(--border-soft); border-radius: 8px;
+  padding: 6px 8px; line-height: 1.5;
+}
+.help-syntax .hs-code code {
+  background: none; padding: 0; font-size: 12px;
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.help-syntax .hs-note { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+
+/* 弹层里的折叠段：长清单（符号键盘有哪些键）折起来，
+   弹层首屏就不用为一段细节付出滚动代价 */
+.help-more { margin: 8px 0 0; }
+.help-more > summary {
+  cursor: pointer; color: var(--accent-text); font-size: 12.5px;
+  user-select: none; display: flex; align-items: center; gap: 6px;
+}
+.help-more > summary:hover { color: var(--accent); }
+.help-more > summary::before { content: "▸"; font-size: 10px; }
+.help-more[open] > summary::before { content: "▾"; }
+.help-more > p { margin: 6px 0 0; font-size: 12.5px; }
+
+/* 结尾署名行：弱化，与正文拉开距离 */
+.help-foot { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--border-soft); color: var(--muted); font-size: 12.5px; }
+
+/* ---------- Toast ---------- */
+/* 放在右下角：右上角会和顶栏的「预设 / 导出 / 分享」按钮打架 */
+#toast-wrap { position: fixed; bottom: 62px; right: 16px; z-index: 100; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.toast {
+  background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  color: var(--text); padding: 8px 14px; border-radius: 9px; box-shadow: var(--shadow);
+  font-size: 13px; max-width: 340px; animation: toast-in .18s ease-out;
+}
+.toast.error { border-left-color: var(--danger); }
+.toast.ok { border-left-color: var(--ok); }
+.toast.info { border-left-color: var(--muted); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 900px) {
+  #topbar { flex-wrap: wrap; }
+  /* 视图选择器（标签页 + 「更多视图」按钮）整体换到第二行：
+     标签页不再是顶栏的直接子元素，宽度 100% 要给到包裹它们的 #kind-picker */
+  #kind-picker { order: 3; width: 100%; justify-content: center; }
+  #layout { flex-direction: column-reverse; }
+  #sidebar { width: 100%; height: 44%; border-right: 0; border-top: 1px solid var(--border); }
+  #stage { flex: 1; }
+  .brand-name { display: none; }
+}
+
+/* 帮助弹层窄屏：步骤条与正文卡片都收成单列，两列排布会把每列压成一条细缝 */
+@media (max-width: 640px) {
+  .help-steps { grid-template-columns: minmax(0, 1fr); }
+  .help-cols { columns: 1; }
+  .modal-card.wide { padding: 14px; }
+  /* 卡片内边距改了，吸顶标题栏的负外边距要跟着改，否则两侧漏出正文 */
+  #modal-help .modal-head { top: -14px; margin: -14px -14px 10px; padding: 12px 14px 10px; }
+}
+
+/* ---------- 滚动条 ---------- */
+/* .f-preview 也算：长公式时出原生粗滚动条，和侧栏的细滚动条摆在一起不成套 */
+.side-panel, .modal-card, .f-preview { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.side-panel::-webkit-scrollbar, .modal-card::-webkit-scrollbar, .f-preview::-webkit-scrollbar { width: 10px; height: 10px; }
+.side-panel::-webkit-scrollbar-thumb, .modal-card::-webkit-scrollbar-thumb, .f-preview::-webkit-scrollbar-thumb {
+  background: var(--border); border-radius: 5px; border: 3px solid transparent; background-clip: content-box;
+}
+.side-panel::-webkit-scrollbar-thumb:hover, .modal-card::-webkit-scrollbar-thumb:hover, .f-preview::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: content-box; }
+.side-panel::-webkit-scrollbar-track, .modal-card::-webkit-scrollbar-track, .f-preview::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- 降低动效偏好 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+  }
+}
+
+/* ---------- 触屏（粗指针）命中区 ---------- */
+/* WCAG 2.5.5 建议指尖目标 ≥44px；14px 色点、2px 内边距的小按钮在手机上极易点错。
+   仅触屏生效：鼠标端不因此撑大视觉 */
+@media (pointer: coarse) {
+  .swatch { position: relative; }
+  .swatch::after { content: ''; position: absolute; inset: -15px; }
+  .plot-tools button { min-width: 40px; min-height: 40px; padding: 8px 10px; }
+  /* 只补了高度：.kp 的 min-width 是 34px，α/π/· 这些单字符键宽还是 34px，
+     指尖目标明显偏窄；补齐到 40px 与其他触控目标一致 */
+  .kp { min-height: 40px; min-width: 40px; }
+  .side-tab { min-height: 44px; padding: 12px 16px; }
+  /* 触控目标补到 40px：这三处此前漏网（✕ / ⚙ / 导出弹层关闭钮都在高频路径上） */
+  .btn.small { min-height: 40px; }
+  .p-toggle { min-height: 40px; min-width: 40px; }
+  .modal-x { min-height: 40px; min-width: 40px; }
+}

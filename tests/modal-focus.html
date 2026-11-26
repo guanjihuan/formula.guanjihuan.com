@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8">
+<title>弹层焦点陷阱自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>弹层焦点陷阱自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+const out = document.getElementById('out');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const lines = [];
+const ok = (c, n, e = '') => lines.push(`${c ? 'PASS' : 'FAIL'}  ${n}${e ? '  — ' + e : ''}`);
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 150; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+const doc = win.document;
+if (!app) { ok(false, '应用加载'); }
+else {
+  doc.getElementById('btn-help').click();
+  await sleep(300);
+  const modal = doc.getElementById('modal-help');
+  ok(!modal.hidden, '帮助弹层已打开');
+  const inModal = () => modal.contains(doc.activeElement);
+  ok(inModal(), '打开后焦点在弹层内', String(doc.activeElement && doc.activeElement.tagName));
+  // 焦点不能落在**视口外**的元素上：帮助弹层里唯一能聚焦的是卡片底部的
+  // 开发者链接，而卡片比视口还高 —— 焦点落在它上面时（preventScroll）
+  // 屏幕上什么也看不见，屏幕阅读器第一句念的还是那个网址。
+  {
+    const r = doc.activeElement.getBoundingClientRect();
+    const vh = win.innerHeight, vw = win.innerWidth;
+    ok(r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw,
+      '打开帮助弹层后焦点落在视口内的元素上',
+      `${doc.activeElement.tagName} top=${Math.round(r.top)} bottom=${Math.round(r.bottom)} 视口高=${vh}`);
+  }
+
+  // 把焦点挪到弹层外（模拟用户点了别处 / 程序移走）
+  doc.getElementById('btn-theme').focus();
+  await sleep(80);
+  ok(!inModal(), '焦点已挪到弹层外');
+  // 按 Tab：焦点必须被拉回弹层内
+  doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  await sleep(150);
+  ok(inModal(), '焦点在弹层外时按 Tab，焦点被拉回弹层内', String(doc.activeElement && doc.activeElement.tagName));
+
+  // 弹层内最后一个可聚焦元素上按 Tab：焦点绕回第一个
+  const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  const items = [...modal.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+  const last = items[items.length - 1];
+  last.focus();
+  await sleep(50);
+  doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  await sleep(150);
+  ok(doc.activeElement === items[0] || modal.contains(doc.activeElement),
+    '在弹层最后一个控件上按 Tab，焦点仍在弹层内', String(doc.activeElement && doc.activeElement.tagName));
+
+  lines.push('');
+  lines.push(lines.some((l) => l.startsWith('FAIL')) ? 'RESULT: FAIL' : 'RESULT: PASS');
+}
+out.textContent = lines.join('\n');
+</script>
+</body>
+</html>

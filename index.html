@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GUAN 公式动画实验室 · Formula Animation Lab</title>
+<meta name="description" content="输入公式，自动识别参数，拖滑块调参，动画演变，导出 GIF / MP4 / PNG">
+<link rel="stylesheet" href="libs/katex/katex.min.css">
+<link rel="stylesheet" href="css/style.css">
+<link rel="icon" href="icon.jpg" type="image/jpeg">
+<link rel="apple-touch-icon" href="icon.jpg">
+<!-- 访客统计（异步加载，不阻塞首屏渲染） -->
+<script async src="https://stats.guanjihuan.com/tracker/tracker.min.js" data-site-id="site_ac361c124b21cc21"></script>
+<script>
+// 首帧前恢复主题：存档是浅色时避免「先黑后白」闪烁（默认深色，html 标签已带 dark）。
+// 有意不解析 #s= 链接里的主题：解码逻辑与 state.js 的清洗规则同源，
+// 复制一份到内联脚本必然漂移；分享链接首开闪一下深色可以接受。
+(() => {
+  let th = 'dark';
+  try {
+    // 新 key 为空时回退到改名前的旧 key（老用户的存档还在那里）
+    let raw = localStorage.getItem('formula-animation-lab:state:v1');
+    if (!raw) raw = localStorage.getItem('formula-animate:state:v1');
+    const s = raw ? JSON.parse(raw) : null;
+    if (s && (s.th === 'dark' || s.th === 'light')) th = s.th;
+  } catch {}
+  document.documentElement.setAttribute('data-theme', th);
+})();
+</script>
+</head>
+<body>
+<header id="topbar">
+  <a class="brand" href="./" title="GUAN 公式动画实验室 · 回到首页">
+    <img class="brand-logo" src="icon.jpg" width="22" height="22" alt="">
+    <span class="brand-name">GUAN 公式动画实验室</span>
+  </a>
+  <div id="kind-picker">
+    <nav id="kind-tabs" aria-label="图形类型"></nav>
+    <button id="btn-kind-more" class="btn ghost small kind-more-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="kind-menu">更多视图 ▾</button>
+    <div id="kind-menu" class="kind-menu" role="menu" aria-label="更多视图" hidden></div>
+  </div>
+  <div class="top-actions">
+    <button id="btn-sidebar" class="btn ghost icon-btn" title="收起侧栏" aria-label="收起侧栏" aria-pressed="false">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>
+    </button>
+    <button id="btn-export" class="btn" title="导出图片 / 动画">导出</button>
+    <button id="btn-share" class="btn ghost" title="复制当前状态分享链接">分享</button>
+    <button id="btn-theme" class="btn ghost icon-btn" title="切换主题" aria-label="切换主题">◐</button>
+    <button id="btn-help" class="btn ghost icon-btn" title="帮助（H）" aria-label="帮助">?</button>
+  </div>
+</header>
+
+<main id="layout">
+  <aside id="sidebar" aria-label="控制面板">
+    <div id="tab-strip" role="tablist" aria-label="侧栏分区">
+      <button class="side-tab active" role="tab" aria-selected="true" aria-controls="tab-math" data-tab="math">公式</button>
+      <button class="side-tab" role="tab" aria-selected="false" aria-controls="tab-params" data-tab="params">参数</button>
+      <button class="side-tab" role="tab" aria-selected="false" aria-controls="tab-view" data-tab="view">图形</button>
+      <button class="side-tab" role="tab" aria-selected="false" aria-controls="tab-presets" data-tab="presets">预设</button>
+    </div>
+
+    <section id="tab-math" class="side-panel" role="tabpanel" aria-label="公式">
+      <div id="plot-list"></div>
+      <div class="row-btns">
+        <button id="btn-add-plot" class="btn small ghost">＋ 添加曲线</button>
+        <button id="btn-clear-all" class="btn small ghost">清空</button>
+      </div>
+      <details id="keypad-box" open>
+        <summary>符号键盘（点击插入）</summary>
+        <div id="keypad"></div>
+      </details>
+    </section>
+
+    <section id="tab-params" class="side-panel" role="tabpanel" aria-label="参数" hidden>
+      <div id="param-list">
+        <div id="param-toolbar">
+          <div class="field field-col">
+            <label for="param-filter">筛选参数</label>
+            <input type="text" id="param-filter" placeholder="按名称筛选（Esc 清空）" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="row-btns">
+            <button id="btn-anim-all" class="btn small ghost">全部动画</button>
+            <button id="btn-anim-none" class="btn small ghost">停用动画</button>
+            <button id="btn-param-reset" class="btn small ghost">全部复位</button>
+          </div>
+        </div>
+        <div id="param-items"><p class="hint">输入含字母参数的公式后，这里会自动生成滑块。</p></div>
+      </div>
+      <div><!-- 动画设置组：控件 id 由 ui/panels.js 按 id 绑定 -->
+        <div class="group-title">动画</div>
+        <div class="field"><label for="anim-duration">时长</label><input type="range" id="anim-duration" min="0.5" max="60" step="0.5"><output id="dur-out" for="anim-duration" class="range-out" aria-live="off">6 秒</output></div>
+        <div class="field"><label for="anim-easing">缓动</label>
+          <select id="anim-easing">
+            <option value="linear">线性</option>
+            <option value="easeInOut">缓入缓出</option>
+            <option value="sine">正弦往复</option>
+          </select>
+        </div>
+        <div class="field"><label for="anim-loop">循环</label>
+          <select id="anim-loop">
+            <option value="loop">循环往复</option>
+            <option value="pingpong">单程折返</option>
+          </select>
+        </div>
+        <div class="checks">
+          <label for="anim-reverse"><input type="checkbox" id="anim-reverse">倒放</label>
+        </div>
+        <p class="hint">勾选参数上的「动画」后，播放时该参数从当前值出发连续往返。</p>
+        <!-- 长说明折起来：参数页控件多，一段五句的说明会把「动画」组挤到折叠线以下；
+             需要时点开即可（与「符号键盘」同一套 details 交互） -->
+        <details class="hint-details">
+          <summary>往复区间、相位与倒放分别是什么意思？</summary>
+          <p class="hint">「循环往复」走满「下限↔上限」，「单程折返」只在「当前值↔上限」之间往返；相位可错开多参数节奏（它会把该参数的波形整体平移，故滑块数值与此刻曲线取值会相差一个相位偏移）。「倒放」让整条时间轴反向展开（波形形状不变），便于导出反向演示的 GIF / MP4。</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="tab-view" class="side-panel" role="tabpanel" aria-label="图形" hidden>
+      <div id="view-domain-2d">
+        <div class="group-title">显示范围（世界坐标）</div>
+        <div class="grid2">
+          <div class="field"><label for="v-xmin">x 最小</label><input type="number" id="v-xmin" step="any"></div>
+          <div class="field"><label for="v-xmax">x 最大</label><input type="number" id="v-xmax" step="any"></div>
+          <div class="field"><label for="v-ymin">y 最小</label><input type="number" id="v-ymin" step="any"></div>
+          <div class="field"><label for="v-ymax">y 最大</label><input type="number" id="v-ymax" step="any"></div>
+        </div>
+        <p class="hint" id="view-eq-hint" hidden></p>
+        <div id="view-t-domain" class="grid2">
+          <div class="field"><label for="v-tmin">t 起点</label><input type="number" id="v-tmin" step="any"></div>
+          <div class="field"><label for="v-tmax">t 终点</label><input type="number" id="v-tmax" step="any"></div>
+        </div>
+        <div class="checks">
+          <label title="y 范围跟着曲线走：改公式、调参数、播放时窗口自动撑到刚好包住曲线。拖动画布、滚轮缩放或手改 x/y 范围都会把它关掉（窗口改由你接管），勾回来即恢复跟随"><input type="checkbox" id="v-autoy">自动适配 y</label>
+        </div>
+        <div class="row-btns">
+          <button id="btn-autofit" class="btn small ghost" title="立即按当前曲线重新适配一次 y 范围，并保持自动跟随">自动适配</button>
+          <button id="btn-reset-view" class="btn small ghost" title="回到当前公式 / 预设自带的显示范围（快捷键 R）">重置视图</button>
+        </div>
+      </div>
+      <div id="view-domain-3d" hidden>
+        <div class="group-title">曲面范围</div>
+        <div class="grid2">
+          <div class="field"><label for="v3-xmin">x 最小</label><input type="number" id="v3-xmin" step="any"></div>
+          <div class="field"><label for="v3-xmax">x 最大</label><input type="number" id="v3-xmax" step="any"></div>
+          <div class="field"><label for="v3-ymin">y 最小</label><input type="number" id="v3-ymin" step="any"></div>
+          <div class="field"><label for="v3-ymax">y 最大</label><input type="number" id="v3-ymax" step="any"></div>
+          <div class="field"><label for="v3-zmin">z 下限（空=自动）</label><input type="text" id="v3-zmin"></div>
+          <div class="field"><label for="v3-zmax">z 上限（空=自动）</label><input type="text" id="v3-zmax"></div>
+        </div>
+        <div class="field"><label for="v3-res">网格密度</label><input type="range" id="v3-res" min="8" max="90" step="1"><output id="res-out" for="v3-res" class="range-out" aria-live="off">36</output></div>
+        <div class="field"><label for="v3-zratio">高度拉伸</label><input type="range" id="v3-zratio" min="0.2" max="3" step="0.05"><output id="zr-out" for="v3-zratio" class="range-out" aria-live="off">1.0</output></div>
+        <div class="checks">
+          <label><input type="checkbox" id="v3-shade">光照</label>
+          <label><input type="checkbox" id="v3-wire">网格线</label>
+          <label><input type="checkbox" id="v3-colorz">高度着色</label>
+          <label><input type="checkbox" id="v3-autorotate">自动旋转</label>
+        </div>
+      </div>
+      <div class="group-title">样式</div>
+      <div class="field"><label for="style-lw">线宽</label><input type="range" id="style-lw" min="1" max="6" step="0.2"><output id="lw-out" for="style-lw" class="range-out" aria-live="off">2.2</output></div>
+      <div class="field"><label for="style-trace">轨迹拖影</label>
+        <select id="style-trace">
+          <option value="off">关闭</option>
+          <option value="fade">渐隐残影</option>
+          <option value="keep">累积保持</option>
+        </select>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="style-grid">网格</label>
+        <label><input type="checkbox" id="style-minor">细网格</label>
+        <label><input type="checkbox" id="style-labels">刻度</label>
+        <label><input type="checkbox" id="style-legend">图例</label>
+        <label title="让 x / y 的单位长度一致（圆不会被拉成椭圆）；范围会自动撑开以容纳整条曲线"><input type="checkbox" id="style-equal">等比例轴</label>
+      </div>
+    </section>
+
+    <section id="tab-presets" class="side-panel" role="tabpanel" aria-label="预设案例" hidden>
+      <div class="group-title">预设案例</div>
+      <div id="preset-grid"></div>
+      <p class="hint">点一张卡片即可载入：会替换当前公式、参数与视图，载入后可用 Ctrl+Z 撤销。</p>
+    </section>
+  </aside>
+
+  <section id="stage" aria-label="绘图区">
+    <div id="plot-wrap">
+      <div id="empty-state" hidden>
+        <svg class="es-icon" width="104" height="66" viewBox="0 0 104 66" aria-hidden="true" focusable="false">
+          <rect x="3" y="3" width="98" height="60" rx="7" fill="none" stroke="currentColor" stroke-opacity=".22" stroke-width="1.5"/>
+          <g stroke="currentColor" stroke-opacity=".13" stroke-width="1">
+            <path d="M12 18 H94 M12 33 H94 M12 48 H94"/>
+            <path d="M24 9 V57 M46 9 V57 M68 9 V57 M90 9 V57"/>
+          </g>
+          <g stroke="currentColor" stroke-opacity=".5" stroke-width="1.6" stroke-linecap="round">
+            <path d="M10 58 H96"/><path d="M10 58 V8"/>
+          </g>
+          <path d="M12 46 C22 46 22 20 33 20 C44 20 44 46 55 46 C66 46 68 30 94 28"
+                fill="none" style="stroke:var(--accent)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="94" cy="28" r="3.6" style="fill:var(--accent)"/>
+        </svg>
+        <p class="es-title">还没有可绘制的公式</p>
+        <p class="es-sub">在左侧输入 LaTeX 或普通表达式，例如 <code>\sin(x)</code>、<code>x^2-4</code></p>
+        <div class="es-actions">
+          <button class="btn small ghost" data-es-slot="0">示例</button>
+          <button class="btn small ghost" data-es-slot="1">示例</button>
+          <button class="btn small ghost" data-es="presets">浏览预设案例</button>
+        </div>
+      </div>
+      <div id="tooltip" class="tooltip" hidden></div>
+    </div>
+    <p id="plot-status" class="sr-only" role="status" aria-live="polite"></p>
+    <p id="plot-help" class="sr-only">绘图区键盘操作：Shift 加方向键平移画面，加号与减号缩放，数字 0 重置视图。左右方向键用于调整动画进度。</p>
+    <div id="anim-bar">
+      <button id="btn-play" class="btn play" title="播放 / 暂停（空格）" aria-label="播放 / 暂停" aria-pressed="false">
+        <svg class="ico-play" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M8 5.2v13.6L19 12z" fill="currentColor"/></svg>
+        <svg class="ico-pause" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M7 5h3.4v14H7zM13.6 5H17v14h-3.4z" fill="currentColor"/></svg>
+      </button>
+      <input type="range" id="timeline" min="0" max="1000" step="1" value="0" aria-label="动画进度">
+      <span id="time-read" class="mono">0.0s</span>
+      <button id="btn-snap" class="btn ghost small" title="回到起点" aria-label="回到起点">|◀</button>
+    </div>
+    <div id="error-strip" role="alert" hidden></div>
+  </section>
+</main>
+
+<!-- 导出弹层 -->
+<div id="modal-export" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-export-title">
+  <div class="modal-card">
+    <div class="modal-head"><h3 id="modal-export-title">导出</h3><button class="modal-x" data-close aria-label="关闭">✕</button></div>
+    <div class="export-tabs" role="group" aria-label="导出格式">
+      <button class="btn seg active" data-fmt="png">PNG 图片</button>
+      <button class="btn seg" data-fmt="gif">GIF 动画</button>
+      <button class="btn seg" data-fmt="mp4">MP4 视频</button>
+    </div>
+    <div id="export-body"></div>
+    <div class="export-progress" hidden><div class="bar" role="progressbar" aria-label="导出进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="fill"></div></div><span id="export-status" role="status"></span></div>
+    <div class="row-btns right"><button id="btn-do-export" class="btn primary">开始导出</button></div>
+  </div>
+</div>
+
+<!-- 帮助弹层 -->
+<div id="modal-help" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-help-title">
+  <div class="modal-card wide">
+    <div class="modal-head"><h3 id="modal-help-title">使用说明</h3><button class="modal-x" data-close aria-label="关闭">✕</button></div>
+    <div id="help-body"></div>
+  </div>
+</div>
+
+<div id="toast-wrap" aria-live="polite" aria-atomic="false"></div>
+
+<script src="libs/math.js"></script>
+<script src="libs/katex/katex.min.js"></script>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>

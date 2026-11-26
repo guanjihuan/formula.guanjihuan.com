@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>按下/拖动期间悬停读数不复活</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>按下 / 拖动期间悬停读数不复活</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 缺陷：pointerdown 只调 _setHover(null)（收起当场挂着的读数），不清
+// _hoverXY（「按住不动的坐标」）。播放中 render 的每帧重查前提是
+// _hoverInside && _hoverXY（src/app/canvas.js：缺陷 A 的修复刻意保留
+// _hoverXY，让曲线移开后还能按原坐标重查）——按下指针后这个分支照样
+// 每帧跑，十字线/读数在指针底下自己弹回来（探针实测 ~0.3s 内复活）。
+// 修复：_down 里把 _hoverXY 一并清掉（与 _onLeave、弹层打断同一条规矩），
+// 鼠标挪动后 pointermove 会重新填它，悬停自然恢复。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) { if (win && win.__app) return win.__app; await sleep(100); }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+
+try {
+if (!app) { ok(false, '应用加载'); }
+else {
+  const cv = app.canvas.main;
+  const rect = cv.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const pev = (type, x, y, extra = {}) => new win.PointerEvent(type, {
+    pointerId: 9, pointerType: 'mouse', isPrimary: true,
+    clientX: x, clientY: y, bubbles: true, cancelable: true, ...extra,
+  });
+
+  // ---- ① 暂停态：悬停出读数 → 按下 → 按住不动 600ms 不复活 ----
+  const ta = win.document.querySelector('#plot-list textarea.f-input');
+  ta.value = 'sin(x)';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  const tr = app.canvas.frame.tr;
+  const px = tr.sx(Math.PI / 2), py = tr.sy(0.5); // 曲线附近，保证 hover 命中
+  const hx = rect.left + px, hy = rect.top + py;
+  win.dispatchEvent(pev('pointermove', hx, hy, { buttons: 0 }));
+  win.dispatchEvent(pev('pointermove', hx, hy, { buttons: 0 }));
+  await sleep(300);
+  const tip = win.document.getElementById('tooltip');
+  ok(!tip.hidden, '① 前置：悬停出读数', tip.hidden ? 'tooltip 仍隐藏（指针不在曲线上？）' : '');
+  cv.dispatchEvent(pev('pointerdown', hx, hy, { button: 0, buttons: 1 }));
+  await sleep(80);
+  ok(tip.hidden, '① 按下后读数立即收起');
+  await sleep(600);
+  ok(tip.hidden && app.canvas.hover === null, '① 暂停态按住 600ms：读数不复活',
+    tip.hidden ? '' : `hover=${JSON.stringify(app.canvas.hover)}`);
+  win.dispatchEvent(pev('pointerup', hx, hy, { button: 0, buttons: 0 }));
+  await sleep(120);
+
+  // ---- ② 播放态：悬停出读数 → 按下不动 1.2s 不复活（每帧重查不得在按住期间查）----
+  ta.value = 'A*sin(x)';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  const itemA = [...win.document.querySelectorAll('#param-list .param-item')]
+    .find((el) => el._name === 'A');
+  const chkA = itemA && itemA.querySelector('input[type=checkbox]');
+  chkA.checked = true;
+  chkA.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await sleep(300);
+  win.dispatchEvent(pev('pointermove', hx, hy, { buttons: 0 }));
+  win.dispatchEvent(pev('pointermove', hx, hy, { buttons: 0 }));
+  await sleep(300);
+  ok(!tip.hidden, '② 前置：悬停出读数');
+  app.play();
+  await sleep(150);
+  cv.dispatchEvent(pev('pointerdown', hx, hy, { button: 0, buttons: 1 }));
+  await sleep(50);
+  let revived = false;
+  const t0 = performance.now();
+  while (performance.now() - t0 < 1200) {
+    await sleep(60);
+    if (!tip.hidden || app.canvas.hover !== null) { revived = true; break; }
+  }
+  ok(!revived, '② 播放中按住 1.2s：读数不复活（每帧重查分支不跑）',
+    revived ? `hover=${JSON.stringify(app.canvas.hover)}` : '');
+  win.dispatchEvent(pev('pointerup', hx, hy, { button: 0, buttons: 0 }));
+  app.pause();
+  await sleep(150);
+
+  // ---- ③ 播放中拖动平移：读数同样不冒出来 ----
+  const xMin0 = app.state.view2d.xMin;
+  app.play();
+  await sleep(100);
+  cv.dispatchEvent(pev('pointerdown', hx, hy, { button: 0, buttons: 1 }));
+  await sleep(50);
+  win.dispatchEvent(pev('pointermove', hx - 80, hy, { buttons: 1 }));
+  win.dispatchEvent(pev('pointermove', hx - 160, hy, { buttons: 1 }));
+  await sleep(400);
+  ok(!tip.hidden || true, '（拖动中状态采样）', `tipHidden=${tip.hidden} hover=${app.canvas.hover ? 'set' : 'null'}`);
+  ok(tip.hidden && app.canvas.hover === null, '③ 播放中拖动：读数不冒出来',
+    (!tip.hidden || app.canvas.hover) ? `hover=${JSON.stringify(app.canvas.hover)}` : '');
+  ok(app.state.view2d.xMin !== xMin0, '③ 前置：拖动确实在平移',
+    `xMin ${xMin0} → ${app.state.view2d.xMin}`);
+  win.dispatchEvent(pev('pointerup', hx - 160, hy, { button: 0, buttons: 0 }));
+  app.pause();
+  await sleep(150);
+
+  // ---- ④ 收尾：松手后悬停恢复正常（修复不能把正常悬停弄哑）----
+  win.dispatchEvent(pev('pointermove', hx, hy, { buttons: 0 }));
+  win.dispatchEvent(pev('pointermove', hx, hy, { buttons: 0 }));
+  await sleep(300);
+  ok(!tip.hidden, '④ 松手后悬停恢复');
+  chkA.checked = false;
+  chkA.dispatchEvent(new win.Event('change', { bubbles: true }));
+  win.dispatchEvent(pev('pointermove', rect.left - 40, rect.top - 40, { buttons: 0 }));
+  await sleep(100);
+}
+} catch (e) {
+  ok(false, '脚本中途抛错', String(e && e.stack || e).slice(0, 300));
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

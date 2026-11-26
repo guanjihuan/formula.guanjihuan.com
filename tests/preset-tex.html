@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预设卡片：公式不能被裁掉</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1100px; height: 620px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>预设卡片：公式完整显示，不被卡片高度裁掉</h1>
+<iframe id="app" src="../index.html" width="1100" height="620"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+// 侧栏给 .pc-tex 限了 40px 高 + overflow:hidden。KaTeX 的行内公式
+// （\frac、\sqrt、cases 环境）画得比行盒高，超出的部分被切掉 ——
+// 「中心极限定理」这种 4 行 cases 的预设只看得见前两行，等于公式给错了。
+//
+// 判据用「墨迹范围」而不是 scrollHeight：KaTeX 内部有些元素
+// （vlist 的 strut 等）盒子的边界会超出可见字形，但并不真的被裁，
+// 按 scrollHeight 判会误报一堆。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const doc = win.document;
+  doc.querySelector('.side-tab[data-tab="presets"]').click();
+  await sleep(400);
+
+  const panel = doc.getElementById('tab-presets');
+  const texes = [...panel.querySelectorAll('.pc-tex')];
+  ok(texes.length > 0, '① 卡片公式都在', String(texes.length));
+
+  // 每张卡片的公式：量「可见的那份 HTML 渲染」（.katex-html）有没有超出容器。
+  // 不能量全部后代：KaTeX 同时渲染一份 MathML 镜像（视觉上被 clip 掉，
+  // 但仍有几何盒），把它算进来会误报几百条。
+  const cut = [];
+  for (const t of texes) {
+    const html = t.querySelector('.katex-html');
+    if (!html) continue;
+    let hi = -Infinity;
+    for (const el of html.querySelectorAll('*')) {
+      const r = el.getBoundingClientRect();
+      if (r.height) hi = Math.max(hi, r.bottom);
+    }
+    if (!Number.isFinite(hi)) continue;
+    const tr = t.getBoundingClientRect();
+    const over = hi - tr.bottom;
+    if (over > 1) cut.push({ txt: t.textContent.slice(0, 20), over: Math.round(over) });
+  }
+  ok(cut.length === 0, '② 没有公式被卡片裁掉',
+    cut.length ? cut.slice(0, 3).map((c) => `${c.txt}(${c.over}px)`).join(' | ') : '');
+
+  // 具体的重灾区：4 行 cases 的分段函数必须四行都在
+  const cct = texes.find((t) => /若\s*x\s*<\s*0/.test(t.textContent));
+  ok(!!cct, '③ 找得到 cases 公式的卡片');
+  if (cct) {
+    const tr = cct.getBoundingClientRect();
+    const html = cct.querySelector('.katex-html');
+    let hi = -Infinity;
+    for (const el of html.querySelectorAll('*')) {
+      const r = el.getBoundingClientRect();
+      if (r.height) hi = Math.max(hi, r.bottom);
+    }
+    // 公式的墨迹要落在容器内 —— 原来只到 40px 高的卡里，四行只剩两行
+    ok(hi <= tr.bottom + 1,
+      '③ cases 公式完整显示（4 行都在）',
+      `墨迹底 ${Math.round(hi)} / 容器底 ${Math.round(tr.bottom)}`);
+  }
+
+  // 侧栏不能出横向滚动条：公式里的宽公式也不该把整条侧栏撑宽
+  ok(panel.scrollWidth <= panel.clientWidth + 1,
+    '④ 侧栏没有横向溢出',
+    `scroll ${panel.scrollWidth} / client ${panel.clientWidth}`);
+
+  // 卡片高度有上限地增长：cases 卡片长一点没关系，但普通卡片不该被撑高
+  const cards = [...panel.querySelectorAll('.preset-card')];
+  const hs = cards.map((c) => c.getBoundingClientRect().height).sort((a, b) => a - b);
+  ok(hs[Math.floor(hs.length / 2)] < 120,
+    '⑤ 典型卡片高度正常', `${Math.round(hs[Math.floor(hs.length / 2)])}px`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

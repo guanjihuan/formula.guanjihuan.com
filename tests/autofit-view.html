@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自动适配在极坐标 / 参数方程下的自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>自动适配（autoFit）在极坐标 / 参数方程下的自检</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+//   autoFit（src/app/model.js）里极坐标与参数方程分支往 xs 里 push 采样点，
+//   但循环体里只声明了 ys —— xs 从未声明。
+//   于是：切到极坐标/参数方程并触发自动适配（autoY 开着时的默认路径），
+//   整段 autoFit 抛 ReferenceError，调用链上层的重编译/重画/落盘全部被跳过：
+//   曲线停在旧画面、窗口不跟着数据走，浏览器控制台里一条红字。
+//   单元自检覆盖不到：expr 层面一切正常，只有「真实浏览器 + 真实坐标系」这条路径踩得到。
+//
+// 这里锁三件事：
+//   ① 极坐标下自动适配不抛错，且 x 窗口按 r(θ) 的实际取值定界（不是 0）
+//   ② 参数方程下自动适配不抛错，且 x/y 窗口按 (x(t), y(t)) 的实际取值定界
+//   ③ 极坐标的窗口以极点为中心对称（心形线这类偏心曲线不该被挤到边上）
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 页面里的未捕获异常：autoFit 抛的 ReferenceError 正是走这条路冒出来的
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e.error)));
+
+async function waitApp(win) {
+  for (let i = 0; i < 300; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  // autoFit 是模块内的函数，从 app 上摸不到入口。
+  // 走应用自己的公开路径触发它：切坐标系 + 让 autoY 开着重新编译。
+  const recompile = () => app.recompile(false, false, { skipResults: true });
+
+  // ---- ① 极坐标 ----
+  app.applyPreset({
+    id: 'af-polar', title: '自动适配自检用（极坐标）', kind: 'polar',
+    texts: ['1 + \\cos(k\\theta)'],   // 心形线：x 窗口应当由 r(θ) 的实际取值定界
+    params: { k: { v: 2, min: 1, max: 5 } },
+    view: { xMin: -2, xMax: 2 },      // 故意只给 x：y 走自动适配
+  });
+  await sleep(400);
+  // 让窗口退回到「需要重新适配」的状态：autoY 开着时 recompile 会跑 autoFit
+  app.state.view2d.xMin = -0.001; app.state.view2d.xMax = 0.001;
+  const beforePolar = errors.length;
+  recompile();
+  await sleep(300);
+  ok(errors.length === beforePolar, '极坐标自动适配不抛未捕获异常',
+    errors.slice(beforePolar).join(' | ') || '无');
+  const pv = app.state.view2d;
+  ok(pv.xMin < -0.5 && pv.xMax > 0.5,
+    '极坐标的 x 窗口按 r(θ) 实际取值定界（不是塌回 0）',
+    `x ${pv.xMin.toFixed(3)}~${pv.xMax.toFixed(3)}`);
+  ok(Math.abs(pv.xMin + pv.xMax) < 1e-9 && Math.abs(pv.yMin + pv.yMax) < 1e-9,
+    '极坐标的窗口以极点为中心对称',
+    `x ${pv.xMin.toFixed(3)}~${pv.xMax.toFixed(3)} / y ${pv.yMin.toFixed(3)}~${pv.yMax.toFixed(3)}`);
+
+  // ---- ② 参数方程 ----
+  app.applyPreset({
+    id: 'af-param', title: '自动适配自检用（参数方程）', kind: 'parametric',
+    texts: ['a \\cos(t)', 'a \\sin(t)'],   // 半径 a 的圆：x/y 窗口都该是 ±a
+    params: { a: { v: 3, min: 1, max: 6 } },
+    view: { xMin: -1, xMax: 1 },
+  });
+  await sleep(400);
+  app.state.view2d.xMin = -0.001; app.state.view2d.xMax = 0.001;
+  app.state.view2d.yMin = -0.001; app.state.view2d.yMax = 0.001;
+  const beforeParam = errors.length;
+  recompile();
+  await sleep(300);
+  ok(errors.length === beforeParam, '参数方程自动适配不抛未捕获异常',
+    errors.slice(beforeParam).join(' | ') || '无');
+  const qv = app.state.view2d;
+  ok(qv.xMin < -1.5 && qv.xMax > 1.5 && qv.yMin < -1.5 && qv.yMax > 1.5,
+    '参数方程的 x/y 窗口按 (x(t), y(t)) 实际取值定界',
+    `x ${qv.xMin.toFixed(3)}~${qv.xMax.toFixed(3)} / y ${qv.yMin.toFixed(3)}~${qv.yMax.toFixed(3)}`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

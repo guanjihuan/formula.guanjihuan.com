@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>交互压力自检</title>
+<style> body { font: 13px system-ui, sans-serif; margin: 16px; } #app { width: 1200px; height: 700px; } pre { background:#f6f6f6; padding:10px; white-space:pre-wrap; }</style>
+</head>
+<body>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 交互压力自检：把界面上每条路径都走一遍（切坐标系 / 预设 / 样式开关 /
+// 视图范围 / 参数面板 / 曲线增删复制 / 符号键盘 / 顶栏 / 撤销重做 /
+// 快捷键 / 清空 / 存档），全程盯着应用窗口里的运行时错误。
+//
+// 为什么要单独做这一组：前面那些自检盯的是「某个功能对不对」，
+// 这里盯的是「有没有哪条路径直接抛异常」。抛异常的路径在真实使用里
+// 表现为「点一下就没反应」「控制台一片红」，而在有具体断言的用例里
+// 往往根本没走到那一步。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const doc = win.document;
+// 捕获 iframe 内的运行时错误与未处理的 Promise 拒绝
+const errs = [];
+win.addEventListener('error', (e) => errs.push('error: ' + (e.message || e.error)));
+win.addEventListener('unhandledrejection', (e) => errs.push('rejection: ' + (e.reason && e.reason.message || e.reason)));
+// headless 下 window.confirm 会挂住整页（CDP 默认不自动应答弹窗）→ 一律放行
+win.confirm = () => true;
+win.alert = () => {};
+const origErr = win.console.error;
+win.console.error = (...a) => { errs.push('console.error: ' + a.map(String).join(' ')); origErr.apply(win.console, a); };
+
+// 每一步只报「这一步新冒出来的错误」：否则第一步出错后，后面每步都会重复报同一条
+let errMark = 0;
+const step = (name, extra = '') => {
+  const e = errs.slice(errMark);
+  errMark = errs.length;
+  ok(e.length === 0, name, e.join(' | ') || extra);
+};
+
+let app = null;
+for (let i = 0; i < 100 && !app; i++) { app = win.__app; if (!app) await sleep(100); }
+ok(!!app, '应用启动');
+const click = (el) => { if (!el) return false; el.click(); return true; };
+const setVal = (el, v) => { if (!el) return false; el.value = v; el.dispatchEvent(new win.Event('input', { bubbles: true })); el.dispatchEvent(new win.Event('change', { bubbles: true })); return true; };
+const key = (el, k, code) => el.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, code: code || `Key${k.toUpperCase()}`, bubbles: true, cancelable: true }));
+
+if (app) {
+  // 每次都重新取输入框：曲线列表会被重建（切坐标系/加曲线/换预设），
+  // 早先抓到的那个元素早就从文档里脱钩了，往它身上写值等于什么都没发生
+  const setFormula = async (txt) => {
+    const t = doc.querySelector('#plot-list textarea.f-input');
+    if (!t) return false;
+    t.value = txt; t.dispatchEvent(new win.Event('input', { bubbles: true }));
+    key(t, 'Enter', 'Enter'); await sleep(500);
+    return true;
+  };
+
+  // 切坐标系：顶栏只列「这条公式画得出」的那几种，
+  // 其余的收在「更多视图」下拉里 —— 这里两条路都走一遍
+  const switchKind = async (k) => {
+    const tab = doc.querySelector(`.kind-tab[data-k="${k}"]`);
+    if (tab) { click(tab); await sleep(400); return true; }
+    click(doc.getElementById('btn-kind-more')); await sleep(150);
+    const item = doc.querySelector(`#kind-menu .km-item[data-k="${k}"]`);
+    click(item); await sleep(400);
+    return true;
+  };
+
+  // 1. 四种坐标系各来一遍
+  for (const k of ['cartesian', 'polar', 'parametric', 'surface']) {
+    await switchKind(k);
+    ok(app.state.kind === k, `切到坐标系 ${k}`, app.state.kind);
+    if (k === 'cartesian') await setFormula('A*sin(x)');
+    if (k === 'polar') await setFormula('1+A*cos(3*theta)');
+    if (k === 'parametric') {
+      // 参数方程是「一个框两行」：第一行 x(t)、第二行 y(t)
+      await setFormula('cos(A*t)\nsin(A*t)');
+    }
+    if (k === 'surface') await setFormula('A*x*y/(1+x^2+y^2)');
+    step(`坐标系 ${k} 交互无运行时错误`);
+  }
+
+  // 2. 预设画廊：逐个点（预设已移到侧栏页签，顶栏无预设按钮，直接点页签）
+  click(doc.querySelector('.side-tab[data-tab="presets"]')); await sleep(200);
+  const cards = doc.querySelectorAll('#preset-grid .preset-card, #preset-grid button');
+  ok(cards.length > 0, '预设画廊有卡片', String(cards.length));
+  for (const c of cards) {
+    click(c); await sleep(350);
+  }
+  step('预设画廊无运行时错误');
+
+  // 3. 样式开关全点一遍
+  //    「等比例轴」在 3D 曲面下是禁用的（对 2D 才有意义），先切回直角坐标，
+  //    否则点它什么也不会发生，断言就成了空转
+  await switchKind('cartesian'); await sleep(200);
+  ok(!doc.getElementById('style-equal').disabled, '直角坐标下「等比例轴」可用');
+  for (const id of ['style-grid', 'style-minor', 'style-labels', 'style-legend']) {
+    const el = doc.getElementById(id);
+    click(el); await sleep(60); click(el); await sleep(60);
+  }
+  // 「等比例轴」不该顺手关掉「自动适配 y」：它改的是画面实际显示的窗口，
+  // 不是用户请求的窗口，用户没要求过的设置不该被悄悄改掉
+  app.state.view2d.autoY = true;
+  click(doc.getElementById('style-equal')); await sleep(150);
+  ok(app.state.view2d.autoY === true, '勾选「等比例轴」不会关掉「自动适配 y」', String(app.state.view2d.autoY));
+  click(doc.getElementById('style-equal')); await sleep(150);
+  ok(app.state.view2d.autoY === true, '取消「等比例轴」也不会关掉「自动适配 y」', String(app.state.view2d.autoY));
+  step('样式开关无运行时错误');
+
+  // 4. 视图范围：合法值 + 非法值（越界、空、非数字）
+  const V = ['v-xmin', 'v-xmax', 'v-ymin', 'v-ymax'];
+  for (const id of V) { setVal(doc.getElementById(id), id === 'v-xmin' ? '-8' : id === 'v-xmax' ? '8' : id === 'v-ymin' ? '-4' : '4'); await sleep(80); }
+  setVal(doc.getElementById('v-xmin'), '999'); await sleep(120);
+  for (const id of ['v-xmin', 'v-xmax', 'v-ymin', 'v-ymax']) { setVal(doc.getElementById(id), ''); await sleep(80); }
+  step('视图范围非法输入无运行时错误');
+  // 「自动适配 y」勾选框与 autoY 状态联动：
+  //   · 拖画布（模拟：直接关 autoY + rerender）后勾选框必须回到「未勾」——
+  //     界面上看得见「窗口已由我接管」是这次改动的全部意义
+  //   · 手动勾上 = 打开跟随并立即重适配；取消 = 接管窗口
+  app.state.view2d.autoY = true;
+  app.rerender(); await sleep(150);
+  const ayBox = doc.getElementById('v-autoy');
+  ok(!!ayBox && ayBox.checked === true, 'autoY 开着时勾选框是勾上的', String(ayBox && ayBox.checked));
+  app.state.view2d.autoY = false;
+  app.rerender(); await sleep(150);
+  ok(ayBox.checked === false, 'autoY 关掉后勾选框回到未勾（接管状态可见）', String(ayBox.checked));
+  app.state.view2d.autoY = true;
+  ayBox.checked = false;
+  ayBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await sleep(150);
+  ok(app.state.view2d.autoY === false, '取消勾选 = 用户接管窗口（autoY 关）', String(app.state.view2d.autoY));
+  const yKeep = [app.state.view2d.yMin, app.state.view2d.yMax];
+  ayBox.checked = true;
+  ayBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await sleep(200);
+  ok(app.state.view2d.autoY === true, '勾上 = 恢复自动跟随', String(app.state.view2d.autoY));
+  ok(app.state.view2d.yMin !== yKeep[0] || app.state.view2d.yMax !== yKeep[1],
+    '勾上后窗口按当前曲线重适配（勾选框路径带 autoFit）',
+    `y ${yKeep[0].toPrecision(6)}~${yKeep[1].toPrecision(6)} → ${app.state.view2d.yMin.toPrecision(6)}~${app.state.view2d.yMax.toPrecision(6)}`);
+  step('自动适配开关联动无运行时错误');
+  // 草稿收尾：上面的 setVal(视图范围) 走了 onViewEdit → 500ms 防抖落盘，
+  // autoY 的中间态会写进共享 localStorage（后续自检与本次调试共用同一个
+  // profile 时，「上个测试留下的 autoY=false 草稿」会让下一个页面的应用
+  // 冷启动成「窗口不跟随」——把最终状态拨回默认并冲刷落盘，别让草稿带毒
+  app.state.view2d.autoY = true;
+  app.rerender(); await sleep(50);
+  // 3D 范围
+  await switchKind('surface'); await sleep(200);
+  // 3D 的采样域与 2D 的「自动适配 y」无关：改它不该顺手关掉用户的开关
+  app.state.view2d.autoY = true;
+  setVal(doc.getElementById('v3-xmin'), '-2'); await sleep(120);
+  ok(app.state.view2d.autoY === true, '改 3D 采样域不会关掉「自动适配 y」', String(app.state.view2d.autoY));
+  for (const id of ['v3-xmin', 'v3-xmax', 'v3-ymin', 'v3-ymax']) { setVal(doc.getElementById(id), id.endsWith('min') ? '-2' : '2'); await sleep(60); }
+  for (const id of ['v3-zmin', 'v3-zmax']) { setVal(doc.getElementById(id), ''); await sleep(60); setVal(doc.getElementById(id), id === 'v3-zmin' ? '0' : '1'); await sleep(60); }
+  for (const id of ['v3-shade', 'v3-wire', 'v3-colorz', 'v3-autorotate']) { const el = doc.getElementById(id); click(el); await sleep(60); click(el); await sleep(60); }
+  setVal(doc.getElementById('v3-res'), '48'); await sleep(80);
+  setVal(doc.getElementById('v3-zratio'), '2'); await sleep(80);
+  setVal(doc.getElementById('style-lw'), '3'); await sleep(80);
+  step('3D 面板交互无运行时错误');
+
+  // 5. 参数面板：滑块/数字/范围/步长/筛选/批量
+  await switchKind('cartesian'); await sleep(200);
+  await setFormula('A*sin(B*x)');
+  const items = doc.querySelectorAll('#param-list .param-item');
+  ok(items.length >= 2, '参数滑块已生成', String(items.length));
+  for (const it of items) {
+    const sl = it.querySelector('.p-slider');
+    if (sl) { sl.value = String(Number(sl.value) + 0.5); sl.dispatchEvent(new win.Event('input', { bubbles: true })); await sleep(80); }
+    const ni = it.querySelector('.p-num');
+    if (ni) { ni.value = '1.5'; ni.dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(80); }
+    const ni2 = it.querySelector('.p-num');
+    if (ni2) { ni2.value = 'abc'; ni2.dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(80); }
+    const adv = it.querySelector('.p-toggle');
+    click(adv); await sleep(60);
+    const advIn = it.querySelectorAll('.p-adv input[type=number]');
+    if (advIn[0]) { advIn[0].value = '-5'; advIn[0].dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(80); }
+    if (advIn[1]) { advIn[1].value = '5'; advIn[1].dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(80); }
+    if (advIn[1]) { advIn[1].value = '-9'; advIn[1].dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(80); }
+    const sel = it.querySelector('.p-adv select');
+    if (sel) { sel.value = '0.01'; sel.dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(80); }
+    const chk = it.querySelector('input[type=checkbox]');
+    if (chk) { chk.checked = !chk.checked; chk.dispatchEvent(new win.Event('change', { bubbles: true })); await sleep(120); }
+  }
+  // 参数标签的 KaTeX 必须渲染得出来：KaTeX 遇到不认识的命令不会抛错，
+  // 而是把这块标签渲染成一行红字报错 —— 参数名反而看不见
+  await setFormula('infinity*x');
+  await sleep(500);
+  {
+    // 滑块列表里还留着之前预设的参数（参数只增不删），要按名字挑出 infinity 那一根
+    const item = Array.from(doc.querySelectorAll('#param-items .param-item')).find((it) => it._name === 'infinity');
+    const nameEl = item ? item.querySelector('.p-name') : null;
+    const html = nameEl ? nameEl.innerHTML : '';
+    ok(!!nameEl && !/mathcolor="#cc0000"|katex-error|Undefined control/.test(html),
+      '参数标签没有 KaTeX 报错',
+      `${html.slice(0, 140)} | names=${JSON.stringify(Array.from(doc.querySelectorAll('#param-items .param-item')).map((it) => it._name))}`);
+  }
+  const f = doc.getElementById('param-filter');
+  setVal(f, 'zzz'); await sleep(150);
+  setVal(f, ''); await sleep(150);
+  click(doc.getElementById('btn-anim-all')); await sleep(150);
+  click(doc.getElementById('btn-anim-none')); await sleep(150);
+  click(doc.getElementById('btn-param-reset')); await sleep(150);
+  click(doc.getElementById('btn-autofit')); await sleep(200);
+  step('参数面板交互无运行时错误');
+
+  // 6. 曲线增删/复制/可见性 + 符号键盘
+  click(doc.getElementById('btn-add-plot')); await sleep(300);
+  const tas = doc.querySelectorAll('#plot-list textarea.f-input');
+  if (tas[1]) { tas[1].value = 'B*cos(x)'; tas[1].dispatchEvent(new win.Event('input', { bubbles: true })); key(tas[1], 'Enter', 'Enter'); await sleep(500); }
+  const copyBtn = doc.querySelector('#plot-list .plot-item .plot-tools button[title="复制这条曲线"]');
+  click(copyBtn); await sleep(400);
+  const visBtn = doc.querySelector('#plot-list .plot-item .vis');
+  click(visBtn); await sleep(200);
+  click(visBtn); await sleep(200);
+  const kps = doc.querySelectorAll('#keypad .kp');
+  ok(kps.length > 0, '符号键盘有按钮', String(kps.length));
+  for (const b of Array.from(kps).slice(0, 12)) { click(b); await sleep(60); }
+  step('曲线/键盘交互无运行时错误');
+
+  // 7. 顶栏：主题/分享/帮助/播放
+  click(doc.getElementById('btn-theme')); await sleep(200);
+  click(doc.getElementById('btn-theme')); await sleep(200);
+  click(doc.getElementById('btn-help')); await sleep(200);
+  click(doc.querySelector('#modal-help [data-close]')); await sleep(150);
+  click(doc.getElementById('btn-share')); await sleep(300);
+  click(doc.getElementById('btn-play')); await sleep(600);
+  click(doc.getElementById('btn-play')); await sleep(200);
+  step('顶栏交互无运行时错误');
+
+  // 8. 撤销/重做
+  for (let i = 0; i < 5; i++) { key(doc.body, 'z', 'KeyZ'); await sleep(200); }
+  for (let i = 0; i < 5; i++) { key(doc.body, 'y', 'KeyY'); await sleep(200); }
+  step('撤销/重做无运行时错误');
+
+  // 9. 重置视图 / 时间轴 / 键盘快捷键
+  key(doc.body, 'r', 'KeyR'); await sleep(300);
+  key(doc.body, 'ArrowLeft'); await sleep(150);
+  key(doc.body, 'ArrowRight'); await sleep(150);
+  const tl = doc.getElementById('timeline');
+  if (tl) { tl.value = '400'; tl.dispatchEvent(new win.Event('input', { bubbles: true })); await sleep(200); }
+  step('快捷键/时间轴无运行时错误');
+
+  // 10. 清空全部 → 空状态示例
+  click(doc.getElementById('btn-clear-all')); await sleep(400);
+  const ex = doc.querySelector('#empty-state button, #empty-state .example');
+  if (ex) { click(ex); await sleep(500); }
+  step('清空/空状态示例无运行时错误');
+
+  // 11. 存档：保存 → 改状态 → 载入
+  try {
+    app.saveLocal?.();
+    await setFormula('Q*sin(x)');
+    app.loadLocal?.();
+    await sleep(400);
+    step('存档载入流程走通');
+  } catch (e) {
+    ok(false, '存档载入流程走通', String(e && e.message));
+  }
+
+  // 12. 侧栏折叠：窄屏（<900px）强制展开，但不能把用户「收起」的偏好抹掉
+  //     注意：这个 iframe 建在「测试页」里（同源，与应用共用 localStorage），
+  //     不能建在应用自己的 document 里——那会往界面上塞一个 iframe。
+  {
+    const KEY = 'formula-animation-lab:sidebar-collapsed';
+    const prev = localStorage.getItem(KEY);
+    try { localStorage.setItem(KEY, '1'); } catch { /* 隐私模式 */ }
+    const narrow = document.createElement('iframe');
+    narrow.style.cssText = 'position:absolute;left:-9999px;top:0;width:600px;height:500px;border:0';
+    narrow.src = '../index.html';
+    document.body.appendChild(narrow);
+    await new Promise((r) => narrow.addEventListener('load', r, { once: true }));
+    await sleep(700);
+    const nb = narrow.contentDocument.body;
+    ok(!nb.classList.contains('sidebar-collapsed'), '窄屏加载时侧栏强制展开', nb.className);
+    // 回到宽屏：用户「收起」的偏好应当恢复
+    narrow.style.width = '1200px';
+    await sleep(700);
+    ok(narrow.contentDocument.body.classList.contains('sidebar-collapsed'), '回到宽屏后恢复「收起侧栏」的偏好', narrow.contentDocument.body.className);
+    narrow.remove();
+    if (prev == null) localStorage.removeItem(KEY); else localStorage.setItem(KEY, prev);
+  }
+
+  // 13. 折腾完一通之后，状态本身还得是「可存档、可还原、无 NaN」的：
+  //     交互路径里最容易留下的坏状态是视图范围被写成了 NaN/Infinity
+  //     （面板输入非法值、缩放、适配都可能碰到），存档一旦带上这种值，
+  //     刷新后读回来就是一片空白。
+  {
+    const { serialize, deserialize } = await import('../src/app/state.js');
+    const st = app.state;
+    const bad = [];
+    const scan = (obj, tag) => {
+      for (const [k, v] of Object.entries(obj || {})) {
+        if (typeof v === 'number' && !Number.isFinite(v)) bad.push(`${tag}.${k}=${v}`);
+      }
+    };
+    scan(st.view2d, 'view2d');
+    scan(st.view3d, 'view3d');
+    for (const [name, cfg] of Object.entries(st.paramCfg || {})) {
+      scan(cfg, `paramCfg.${name}`);
+      if (cfg.min > cfg.max) bad.push(`paramCfg.${name} 上下限反了`);
+    }
+    ok(bad.length === 0, '交互之后状态里没有 NaN / Infinity', bad.join(' | '));
+    let snap = null, back = null;
+    try { snap = serialize(st); back = deserialize(snap); } catch (e) { bad.push('序列化抛错: ' + e.message); }
+    ok(!!back && !!back.view2d && !!back.view3d, '交互之后状态仍可序列化并还原',
+      back ? '' : String(bad.join(' | ')));
+    if (back) {
+      const same = JSON.stringify(back.view2d) === JSON.stringify(snap.v2);
+      ok(same, '还原后的视图范围与存档一致', `${JSON.stringify(back.view2d)} vs ${JSON.stringify(snap.v2)}`);
+    }
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

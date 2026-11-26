@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>结构变化与「更多视图」下拉：挂起的编辑不许改视图，下拉不许关不掉</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  iframe { width: 1000px; height: 560px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>两条「用户没要求、却发生了」的行为</h1>
+<p>① 结构变化（添加曲线 / 清空）会让挂起的公式重编译继续跑，那次重编译带的是
+「用户改公式」的语义（autoKind：按新公式重判视图）—— 于是用户刚加的曲线被换到别的坐标系去、
+还被暂存起来，与用户做的事毫无关系。<br>
+② 「更多视图」下拉失焦不关闭：菜单开着时全局快捷键全部让位（空格不播放、R 不重置视图），
+键盘用户被一个关不掉的下拉困住。</p>
+<iframe id="app" src="../index.html" width="1000" height="560"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+//   ① onFormulaInput 的防抖回调（clearViewBase + recompile(autoKind)）在结构
+//      变化之后才落地 → 自动切视图 + 把刚加的曲线暂存。兄弟路径（载入预设、
+//      撤销还原）都会取消挂起的重编译，只有「添加曲线 / 清空 / 空状态示例」没有。
+//   ② 「更多视图」下拉只有「点外面 / Esc / 选一项」三条关闭路径，Tab 走出去后
+//      它一直开着，而全局快捷键在菜单开着时全部 return —— 空格与 R 都失灵。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+const doc = win.document;
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const setFormula = async (txt) => {
+    const ta = doc.querySelector('.f-input');
+    ta.value = txt;
+    ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  };
+  const click = (el) => el.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+
+  // ---------- ① 添加曲线：挂起的公式重编译不许改视图 ----------
+  {
+    const st = app.state;
+    st.kind = 'cartesian';
+    st.plots = [{ id: 'p1', text: 'x*y', text2: '', visible: true }];
+    app.plots.structuralChange();
+    await sleep(400);
+
+    await setFormula('x*y + 1');        // 排一次重编译（260ms 防抖）
+    click(doc.getElementById('btn-add-plot'));   // 260ms 内点「添加曲线」
+    const justAfter = { kind: st.kind };
+    await sleep(700);                   // 让排队的回调（如果还在）到点
+    ok(st.kind === 'cartesian',
+      '添加曲线：坐标系没有被挂起的重编译改掉',
+      `kind=${st.kind}（刚点完时 ${justAfter.kind}）`);
+    ok(st.plots.length === 2,
+      '添加曲线：两条曲线都在明面上（没被暂存）', `plots=${st.plots.length} parked=${st.parkedPlots?.length || 0}`);
+    ok(!(st.parkedPlots && st.parkedPlots.length),
+      '添加曲线：没有曲线被暂存起来', `parked=${st.parkedPlots?.length || 0}`);
+  }
+
+  // ---------- ② 清空全部：同样不许改视图 ----------
+  {
+    const st = app.state;
+    st.kind = 'cartesian';
+    st.plots = [{ id: 'p1', text: 'x*y', text2: '', visible: true }];
+    app.plots.structuralChange();
+    await sleep(300);
+    await setFormula('x*y + 2');
+    // 「清空」有确认闸（应用内 confirmDialog，#modal-confirm）：
+    // 等弹层出现并替用户点「清空」那颗确认键
+    click(doc.getElementById('btn-clear-all'));
+    for (let i = 0; i < 50; i++) {
+      const b = doc.querySelector('#modal-confirm .modal-card .btn.primary');
+      if (b) { b.click(); break; }
+      await sleep(100);
+    }
+    await sleep(700);
+    ok(st.kind === 'cartesian', '清空全部：坐标系没有被挂起的重编译改掉', `kind=${st.kind}`);
+  }
+
+  // ---------- ③ 「更多视图」下拉：焦点走出去就关掉 ----------
+  {
+    const more = doc.getElementById('btn-kind-more');
+    const menu = doc.getElementById('kind-menu');
+    more.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    await sleep(120);
+    ok(app._kindMenuOpen === true && !menu.hidden, '下拉：能打开', `open=${app._kindMenuOpen}`);
+
+    // Tab 走出下拉：真实浏览器里是「当前聚焦的菜单项」上冒泡出 focusout，
+    // relatedTarget 是新焦点所在处。这里照着这个形状发（冒泡到菜单容器上）
+    const canvas = doc.getElementById('canvas') || doc.querySelector('canvas');
+    const focused = doc.activeElement;
+    ok(!!focused && menu.contains(focused), '下拉：打开后焦点在菜单里',
+      `activeElement=${focused?.className || focused?.tagName}`);
+    focused?.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true, relatedTarget: canvas }));
+    await sleep(120);
+    ok(app._kindMenuOpen === false && menu.hidden === true,
+      '下拉：焦点移出去就关闭（此前关不掉）', `open=${app._kindMenuOpen}`);
+
+    // 关掉之后全局快捷键恢复：R 能重置视图
+    const before = JSON.stringify(app.state.view2d);
+    app.state.view2d.xMin = -123; app.state.view2d.xMax = 123;
+    win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+    await sleep(200);
+    ok(JSON.stringify(app.state.view2d) !== JSON.stringify({ xMin: -123, xMax: 123 }),
+      '下拉关掉后快捷键恢复（R 能重置视图）', before.slice(0, 40));
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

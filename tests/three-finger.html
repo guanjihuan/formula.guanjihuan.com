@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>三指手势自检：三指在位时移动不引起视图变化</title></head>
+<body>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 缺陷：三指在位时 _move 漏过 pinch 分支（size!==2 提前返回），落到
+// pan 分支 —— 手掌边缘误触（第三指蹭上画布）后，任何一指的移动都被当成
+// 平移，视图按该指自按下以来的总位移猛跳（实测 17.9 世界单位）。
+// 修复：size>2 时 _move 直接 return。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) { if (win && win.__app) return win.__app; await sleep(100); }
+  return null;
+}
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+try {
+  const cv = app.canvas.main;
+  const rect = cv.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const pev = (type, id, x, y) => new win.PointerEvent(type, {
+    pointerId: id, pointerType: 'touch', isPrimary: id === 30,
+    button: type === 'pointerdown' ? 0 : -1, buttons: type === 'pointerup' ? 0 : 1,
+    clientX: x, clientY: y, bubbles: true, cancelable: true,
+  });
+  cv.dispatchEvent(pev('pointerdown', 30, cx - 100, cy));
+  await sleep(30);
+  ok(!!app.canvas._drag, 'f1 落下：_drag 建立', `mode=${app.canvas._drag?.mode} lastX=${app.canvas._drag?.lastX}`);
+  const lastX1 = app.canvas._drag?.lastX;
+  cv.dispatchEvent(pev('pointerdown', 31, cx + 100, cy));
+  await sleep(30);
+  ok(!!app.canvas._drag, 'f2 落下：_drag 仍存在');
+  ok(app.canvas._drag && app.canvas._drag.lastX !== undefined,
+    'f2 落下后 _drag.lastX=', `lastX=${app.canvas._drag?.lastX}（f1 的 lastX=${lastX1}）`);
+  // 三指在位：移动任意一指不得改变视图
+  cv.dispatchEvent(pev('pointerdown', 32, cx + 300, cy + 100));
+  await sleep(30);
+  const xMin0 = app.state.view2d.xMin;
+  win.dispatchEvent(pev('pointermove', 32, cx + 305, cy + 100));
+  await sleep(120);
+  const xMin1 = app.state.view2d.xMin;
+  ok(Math.abs(xMin1 - xMin0) < 0.01, '三指在位：移动 f2 不引起视图变化',
+    `xMin ${xMin0} → ${xMin1}`);
+  // 抬第三指回两指 → 捏合基准重建，随后两指移动应正常捏合（缩放而非平移猛跳）
+  win.dispatchEvent(pev('pointerup', 32, cx + 305, cy + 100));
+  await sleep(60);
+  ok(app.canvas._pinchState === null, '3→2 后捏合基准已重建（_pinchState=null）');
+  // 两指捏合：f1 → cx-60、f2 → cx+60（间距 200→120，缩小跨度）
+  win.dispatchEvent(pev('pointermove', 30, cx - 60, cy));
+  await sleep(120);
+  win.dispatchEvent(pev('pointermove', 31, cx + 60, cy));
+  await sleep(120);
+  const xMin2 = app.state.view2d.xMin, xMax2 = app.state.view2d.xMax;
+  ok((xMax2 - xMin2) < (xMin1 !== undefined ? 20 : 20) && app.canvas._pinchState !== null,
+    '两指移动恢复正常捏合', `span=${(xMax2 - xMin2).toFixed(2)}`);
+  win.dispatchEvent(pev('pointerup', 30, cx - 60, cy));
+  win.dispatchEvent(pev('pointerup', 31, cx + 60, cy));
+  await sleep(100);
+} catch (e) { ok(false, '脚本中途抛错', String(e && e.stack || e).slice(0, 300)); }
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

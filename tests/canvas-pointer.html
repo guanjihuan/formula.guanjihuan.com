@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>画布指针手势与悬停读数的浏览器自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>动画读数回得来 / 读数收得回 / 丢失 pointerup / 捏合两指重合</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 在真应用（iframe）里锁 §138 的四条画布缺陷：
+// ① 缺陷 A：播放中曲线暂时移开指针，读数/十字线必须自动回来（不用晃鼠标）。
+//    旧代码拿「上一帧命中」当前提：命中一失败就永远跳过重查。
+// ② 缺陷 B：悬停出读数后改公式（clearTrail 只清内部状态不通知界面），
+//    #tooltip 必须收起，不能挂着上一条曲线的数值。
+// ③ 缺陷 C：按下拖动后 pointerup 不送达（拖出窗口松手），随后 buttons===0 的
+//    pointermove 必须走抬起流程，画面不许继续平移。
+// ④ 缺陷 D：双指捏合到间距 0，缩放一步就打到钳制边界（跨度 ×5）；连发直接打满。
+//    比例无效的帧必须跳过，视图不得跳变。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+
+try {
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const cv = app.canvas.main;
+  const rect = cv.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const pev = (type, x, y, extra = {}) => new win.PointerEvent(type, {
+    pointerId: 5, pointerType: 'mouse', isPrimary: true, button: -1, buttons: 0,
+    clientX: x, clientY: y, bubbles: true, cancelable: true, ...extra,
+  });
+
+  // ---------- 公共准备：sin(x)，指针悬在曲线的一点上 ----------
+  const ta = win.document.querySelector('#plot-list textarea.f-input');
+  ta.value = 'sin(x)';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+
+  // 找曲线上一个屏幕点：sin 峰值 x=π/2 在视图内的位置
+  const tr = app.canvas.frame.tr;
+  const peakX = Math.PI / 2;
+  const px = tr.sx(peakX), py = tr.sy(1);
+  const clientX = rect.left + px, clientY = rect.top + py;
+
+  // ① 缺陷 B（先做 B：它不需要播放，做完把状态摆回干净的样子）
+  win.dispatchEvent(pev('pointermove', clientX, clientY));
+  win.dispatchEvent(pev('pointermove', clientX, clientY));
+  await sleep(300);
+  const tip = win.document.getElementById('tooltip');
+  ok(!tip.hidden, 'B 前置：悬停在曲线上出读数', tip.hidden ? 'tooltip 仍隐藏' : '');
+  ok(!!app.canvas.hover, 'B 前置：canvas.hover 已命中');
+  // 改公式 → recompile → clearTrail：tooltip 必须收起
+  ta.value = '2*x';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  ok(tip.hidden, 'B: 改公式后读数面板收起（clearTrail 必须通知界面）');
+  ok(app.canvas.hover === null, 'B: 内部 hover 状态一并作废');
+  ok(!app.canvas._hoverTrail, 'B: 限流定时器不残留');
+
+  // ① 缺陷 A：极坐标 r=A（A 开动画播放）——圆反复涨缩，扫过指针所在的半径。
+  //    指针静止不动：圆暂时离开时读数必须消失，圆转回来后读数必须自动回来
+  //    （旧代码命中一失败就永远跳过重查，只能晃鼠标恢复）。
+  //    注意直角坐标下 hoverQuery 是竖直扫描线、恒命中，测不出这个缺陷；
+  //    极坐标/参数方程按屏幕距离（14px）判命中，才会真的「移开」。
+  app.setKind('polar');
+  await sleep(500);
+  // 换坐标系会重建公式栏（textarea 换成新节点，旧节点已从 DOM 摘除）：
+  // 必须重新取一次再派发 input。早先这里沿用换坐标系之前取的旧节点 ——
+  // 那时旧节点的监听还没被拆（重建只换 DOM、不拆监听），往死节点派发事件
+  // 居然还能改到状态，纯属侥幸；监听按契约拆掉之后这条捷径就没了，
+  // 于是「极坐标下参数 A 不出现」，自检在这里崩掉。
+  const taP = win.document.querySelector('#plot-list textarea.f-input');
+  taP.value = 'A';
+  taP.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  const itemA = [...win.document.querySelectorAll('#param-list .param-item')]
+    .find((el) => el._name === 'A');
+  const chkA = itemA && itemA.querySelector('input[type=checkbox]');
+  chkA.checked = true;
+  chkA.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await sleep(300);
+  // 指针放在极点右侧 ~1/4 画布宽处：A 扫过该半径时命中，离开时丢失
+  const rect2 = cv.getBoundingClientRect();
+  const probeX = rect2.left + rect2.width / 2 + rect2.width * 0.18;
+  const probeY = rect2.top + rect2.height / 2;
+  win.dispatchEvent(pev('pointermove', probeX, probeY));
+  await sleep(200);
+  app.play();
+  let sawLoss2 = false, sawRecover2 = false;
+  const tA = performance.now();
+  while (performance.now() - tA < 8000) {
+    await sleep(80);
+    if (!app.state.anim.playing) break;
+    const hv = app.canvas.hover;
+    if (hv === null) { sawLoss2 = true; }
+    else if (sawLoss2) { sawRecover2 = true; break; }
+  }
+  app.pause();
+  ok(sawLoss2, 'A: 动画中出现了「曲线移开指针」的窗口（测试前置成立）');
+  ok(sawRecover2, 'A: 曲线转回来后读数自动恢复（无需晃动鼠标）');
+  // 收尾：动画关掉、指针移出画布
+  chkA.checked = false;
+  chkA.dispatchEvent(new win.Event('change', { bubbles: true }));
+  win.dispatchEvent(pev('pointermove', rect2.left - 40, rect2.top - 40));
+  await sleep(200);
+
+  // ③ 缺陷 C：切回直角坐标，按下 → 拖动 → pointerup 不送达 → buttons:0 的 move 不得再平移
+  app.setKind('cartesian');
+  await sleep(500);
+  const xMinC0 = app.state.view2d.xMin;
+  cv.dispatchEvent(pev('pointerdown', cx, cy, { button: 0, buttons: 1 }));
+  win.dispatchEvent(pev('pointermove', cx + 60, cy, { button: -1, buttons: 1 }));
+  await sleep(120);
+  const xMinC1 = app.state.view2d.xMin;
+  ok(xMinC1 !== xMinC0, 'C 前置：按住拖动在平移', `${xMinC0} → ${xMinC1}`);
+  // 模拟「拖出窗口松手」：没有 pointerup，直接来一个 buttons=0 的 move
+  win.dispatchEvent(pev('pointermove', cx + 120, cy, { button: -1, buttons: 0 }));
+  await sleep(120);
+  const xMinC2 = app.state.view2d.xMin;
+  ok(app.canvas.pointers.size === 0, 'C: buttons=0 的 move 清掉了指针表（抬起流程生效）');
+  ok(app.canvas._drag === null, 'C: 拖拽状态已复位');
+  // 再来一次 buttons=0 的 move：视图必须纹丝不动
+  win.dispatchEvent(pev('pointermove', cx + 200, cy, { button: -1, buttons: 0 }));
+  await sleep(120);
+  ok(app.state.view2d.xMin === xMinC2, 'C: 之后任何移动不再平移画面',
+    `${xMinC2} → ${app.state.view2d.xMin}`);
+
+  // ④ 缺陷 D：双指捏合到间距 0
+  const yMinD0 = app.state.view2d.yMin, yMaxD0 = app.state.view2d.yMax;
+  const spanD0 = yMaxD0 - yMinD0;
+  const idA = 20, idB = 21;
+  const ax = cx - 100, ay = cy;
+  cv.dispatchEvent(new win.PointerEvent('pointerdown', { pointerId: idA, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: ax, clientY: ay, bubbles: true, cancelable: true }));
+  cv.dispatchEvent(new win.PointerEvent('pointerdown', { pointerId: idB, pointerType: 'touch', isPrimary: false, button: 0, buttons: 1, clientX: cx + 100, clientY: ay, bubbles: true, cancelable: true }));
+  // 200 → 100 → 0：逐步合拢
+  const pinchTo = (half) => {
+    win.dispatchEvent(new win.PointerEvent('pointermove', { pointerId: idA, pointerType: 'touch', isPrimary: true, clientX: cx - half, clientY: ay, bubbles: true, cancelable: true }));
+    win.dispatchEvent(new win.PointerEvent('pointermove', { pointerId: idB, pointerType: 'touch', isPrimary: false, clientX: cx + half, clientY: ay, bubbles: true, cancelable: true }));
+  };
+  pinchTo(50);   // d=100
+  await sleep(60);
+  pinchTo(0);    // d=0：重合，这一帧必须被跳过
+  await sleep(60);
+  const spanD1 = app.state.view2d.yMax - app.state.view2d.yMin;
+  ok(spanD1 / spanD0 < 5.5, 'D: 间距 0 的一帧被跳过（视图没有一步 ×5）',
+    `跨度比 ${spanD1 / spanD0}`);
+  // 再分开：基准必须还活着（不能卡死在 0）
+  pinchTo(100);  // d=200
+  await sleep(60);
+  const spanD2 = app.state.view2d.yMax - app.state.view2d.yMin;
+  ok(spanD2 < spanD1, 'D: 重新分开时捏合继续生效（基准没有被 0 卡死）',
+    `${spanD1} → ${spanD2}`);
+  ok(spanD2 / spanD0 > 0.5 && spanD2 / spanD0 < 1.5, 'D: 缩放比例大致正确（×2 张开 → ×0.5 跨度）',
+    `总跨度比 ${spanD2 / spanD0}`);
+  // 抬起两指，收尾
+  win.dispatchEvent(new win.PointerEvent('pointerup', { pointerId: idA, pointerType: 'touch', isPrimary: true, clientX: cx - 100, clientY: ay, bubbles: true, cancelable: true }));
+  win.dispatchEvent(new win.PointerEvent('pointerup', { pointerId: idB, pointerType: 'touch', isPrimary: false, clientX: cx + 100, clientY: ay, bubbles: true, cancelable: true }));
+  await sleep(120);
+  ok(app.canvas.pointers.size === 0, 'D 收尾: 指针表清空');
+  app.resetView();
+  await sleep(200);
+
+  // ⑤ 缺陷 E（§143）：捏合中第三指落下再抬起 —— 回到两指后基准必须重建，
+  //    不能拿第三指落下前的旧基准算比例（视图猛跳）。
+  //    剧本：两指捏合建立基准 → 捏合几帧 → 第三指落下（_pinch 停摆）→
+  //    两指继续大幅移动（_pinch 不跑，基准陈旧）→ 抬第三指 → 再动一指：
+  //    修复前这一帧用陈旧基准，缩放量与手势脱节；修复后基准重建、首帧跳过。
+  const yMinE0 = app.state.view2d.yMin, yMaxE0 = app.state.view2d.yMax;
+  const spanE0 = yMaxE0 - yMinE0;
+  const idE = 22;
+  const axE = cx - 100, ayE = cy;
+  cv.dispatchEvent(new win.PointerEvent('pointerdown', { pointerId: idA, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: axE, clientY: ayE, bubbles: true, cancelable: true }));
+  cv.dispatchEvent(new win.PointerEvent('pointerdown', { pointerId: idB, pointerType: 'touch', isPrimary: false, button: 0, buttons: 1, clientX: cx + 100, clientY: ayE, bubbles: true, cancelable: true }));
+  pinchTo(50);   // 建立基准并捏合一帧（d=100）
+  await sleep(60);
+  // 第三指落下：_pinch 对 3 指直接返回，基准停在 d=100 时代
+  cv.dispatchEvent(new win.PointerEvent('pointerdown', { pointerId: idE, pointerType: 'touch', isPrimary: false, button: 0, buttons: 1, clientX: cx, clientY: ayE - 80, bubbles: true, cancelable: true }));
+  await sleep(60);
+  // 三指状态下两指大幅移动（修复点：_drag 仍在，A 指走平移；这里只造位移动作）
+  win.dispatchEvent(new win.PointerEvent('pointermove', { pointerId: idA, pointerType: 'touch', isPrimary: true, clientX: cx + 200, clientY: ayE, bubbles: true, cancelable: true }));
+  await sleep(60);
+  // 抬起第三指 → 回到两指；两指间距此刻已是 300+200=？ A 在 cx+200、B 在 cx+100 → d=100
+  // （A 从 cx-100 移到 cx+200，B 还在 cx+100 —— 间距从 200 → 100）
+  win.dispatchEvent(new win.PointerEvent('pointerup', { pointerId: idE, pointerType: 'touch', isPrimary: false, clientX: cx, clientY: ayE - 80, bubbles: true, cancelable: true }));
+  await sleep(60);
+  ok(app.canvas._pinchState === null, 'E: 三指抬起回到两指后捏合基准已重建（置空）');
+  // 陈旧基准下这一帧 ratio = 100/100（旧基准 d=100、现在 d=100）看似无害——
+  // 但基准里的 mid 也是旧的；真正的断言是「基准已清、下一帧重新建立」，
+  // 再捏一帧确认缩放路径完整可用：
+  win.dispatchEvent(new win.PointerEvent('pointermove', { pointerId: idA, pointerType: 'touch', isPrimary: true, clientX: cx - 50, clientY: ayE, bubbles: true, cancelable: true }));
+  await sleep(60);
+  const spanE1 = app.state.view2d.yMax - app.state.view2d.yMin;
+  ok(Number.isFinite(spanE1) && spanE1 > 0, 'E: 重建后的捏合继续正常工作',
+    `跨度 ${spanE0.toFixed(2)} → ${spanE1.toFixed(2)}`);
+  // 抬起全部手指收尾
+  win.dispatchEvent(new win.PointerEvent('pointerup', { pointerId: idA, pointerType: 'touch', isPrimary: true, clientX: cx - 50, clientY: ayE, bubbles: true, cancelable: true }));
+  win.dispatchEvent(new win.PointerEvent('pointerup', { pointerId: idB, pointerType: 'touch', isPrimary: false, clientX: cx + 100, clientY: ayE, bubbles: true, cancelable: true }));
+  await sleep(120);
+  ok(app.canvas.pointers.size === 0, 'E 收尾: 指针表清空');
+  app.resetView();
+  await sleep(200);
+
+  // ⑥ 缺陷 F（§163）：弹层（导出/帮助/预设）盖住画布时，窗口级 pointermove
+  //    仍在几何上命中画布 —— 悬停读数会印在弹层遮罩上（截图里导出弹层上方
+  //    悬着一条 "x = 3.124 …"）。弹层开着时读数必须收起；关掉后晃鼠标恢复。
+  //    播放中的每帧重查走同一前提（render 里的 _hoverInside 分支），一并锁住。
+  //    前置：悬停在曲线上出读数（复用 ① 的直角坐标 sin(x)，指针还没移出画布）。
+  app.setKind('cartesian');
+  await sleep(400);
+  const taF = win.document.querySelector('#plot-list textarea.f-input');
+  taF.value = 'sin(x)';
+  taF.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  const trF = app.canvas.frame.tr;
+  const fxC = rect.left + trF.sx(Math.PI / 2), fyC = rect.top + trF.sy(0.5);
+  win.dispatchEvent(pev('pointermove', fxC, fyC));
+  win.dispatchEvent(pev('pointermove', fxC, fyC));
+  await sleep(300);
+  const tipF = win.document.getElementById('tooltip');
+  ok(!tipF.hidden, 'F 前置: 悬停出读数', tipF.hidden ? 'tooltip 仍隐藏' : '');
+  // 开导出弹层（不经鼠标：键盘 E，避免 pointerleave 本身就把读数收掉）
+  win.document.getElementById('btn-export').click();
+  await sleep(300);
+  ok(!win.document.getElementById('modal-export').hidden, 'F 前置: 导出弹层已打开');
+  // 弹层开着，鼠标在画布区（被遮罩盖住）内移动：读数必须保持收起
+  win.dispatchEvent(pev('pointermove', fxC + 30, fyC + 10));
+  await sleep(300);
+  ok(tipF.hidden, 'F: 弹层开着时鼠标在遮罩下移动，读数不冒出来');
+  ok(app.canvas.hover === null, 'F: 内部 hover 状态已作废');
+  // 播放中同样不许从「每帧重查」分支冒出来
+  app.play();
+  await sleep(400);
+  ok(tipF.hidden, 'F: 播放中弹层开着，每帧重查也不出读数');
+  app.pause();
+  await sleep(120);
+  // 关掉弹层后晃一下鼠标：读数恢复（修复不能把正常悬停弄哑）
+  win.document.querySelector('#modal-export .modal-x').click();
+  await sleep(200);
+  win.dispatchEvent(pev('pointermove', fxC + 40, fyC + 15));
+  await sleep(300);
+  ok(!tipF.hidden, 'F 收尾: 弹层关掉后晃鼠标读数恢复');
+  win.dispatchEvent(pev('pointermove', rect.left - 40, rect.top - 40));
+  await sleep(200);
+}
+} catch (e) {
+  ok(false, '脚本中途抛错', String(e && e.stack || e).slice(0, 300));
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>渐隐残影在暂停后是否继续淡出的浏览器自检</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>渐隐残影：暂停后最后一帧的残影要继续淡出</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：残影层的衰减（destination-out）写在 `animating && …` 里，
+// 而主循环只在播放中出帧 → 动画一停，最后一帧的残影就永远挂在屏幕上
+// （实测暂停 2.5s 后仍有 12 万个不透明像素一动不动）。
+// 这里量的是残影层（app.canvas.trail）里非透明像素的个数：
+//   暂停瞬间应当还不少（残影确实画过），
+//   1.8s 之后应当基本清空（alpha 每帧乘 0.925，约 1.2s 降到看不见）。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitApp(win) {
+  for (let i = 0; i < 100; i++) {
+    if (win && win.__app) return win.__app;
+    await sleep(100);
+  }
+  return null;
+}
+// 残影层里「看得见」的像素数（alpha > 2/255）
+function visiblePixels(canvas) {
+  const ctx = canvas.getContext('2d');
+  const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  let n = 0;
+  for (let i = 3; i < d.length; i += 4) if (d[i] > 2) n++;
+  return n;
+}
+// 残影层里残留的像素数（含 alpha=1~2 的余量）
+function anyPixels(canvas) {
+  const ctx = canvas.getContext('2d');
+  const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  let n = 0;
+  for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++;
+  return n;
+}
+// 残影层里最亮的一个像素的 alpha（255 = 完全不透明）
+function maxAlpha(canvas) {
+  const ctx = canvas.getContext('2d');
+  const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  let mx = 0;
+  for (let i = 3; i < d.length; i += 4) if (d[i] > mx) mx = d[i];
+  return mx;
+}
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const app = await waitApp(win);
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  // 准备：A*sin(x)，给 A 开动画（曲线要动，残影才有得看）
+  const ta = win.document.querySelector('#plot-list textarea.f-input');
+  ta.value = 'A*sin(x)';
+  ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await sleep(700);
+  const item = [...win.document.querySelectorAll('#param-list .param-item')]
+    .find((el) => el.querySelector('.p-name')?.textContent.includes('A'));
+  const chk = item && item.querySelector('input[type=checkbox]');
+  if (chk && !chk.checked) {
+    chk.checked = true;
+    chk.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+  await sleep(300);
+  ok(!!app.state.paramCfg.A && app.state.paramCfg.A.animOn, 'A 已开启动画');
+
+  // 拖影模式切到「渐隐」
+  const sel = win.document.getElementById('style-trace');
+  sel.value = 'fade';
+  sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await sleep(200);
+  ok(app.state.style.trace === 'fade', '拖影模式为渐隐', app.state.style.trace);
+
+  // 播一小会儿，让残影积累起来，然后暂停
+  app.play();
+  await sleep(700);
+  app.pause();
+  await sleep(60);
+  const before = visiblePixels(app.canvas.trail);
+  const beforeMax = maxAlpha(app.canvas.trail);
+  ok(before > 100, '播放时残影确实画进了残影层', `可见像素 ${before}`);
+
+  // 暂停后不该继续出新残影，但残影要继续淡出
+  // （半程就要明显变淡：只看「最后清空了」会漏掉「先冻 1.2s 再突然消失」）
+  await sleep(400);
+  const midMax = maxAlpha(app.canvas.trail);
+  ok(midMax < beforeMax * 0.6, '暂停后残影在继续变淡（不是冻住再突然消失）',
+    `最亮 alpha ${beforeMax} → ${midMax}`);
+
+  await sleep(2200);
+  const after = visiblePixels(app.canvas.trail);
+  const left = anyPixels(app.canvas.trail);
+  ok(after < before * 0.05, '暂停后残影继续淡出（不再冻在屏幕上）', `${before} → ${after}`);
+  ok(left === 0, '淡完之后残影层彻底清空（不留 1~2/255 的余量）', `残留像素 ${left}`);
+  ok(!app.canvas.trailPending, '淡完之后不再白画帧（trailPending 归零）', String(app.canvas.trailPending));
+
+  // 「累积保持」模式的残影本来就不该淡：暂停后主循环必须停下来，
+  // 否则会一直白出帧（空转烧 CPU）
+  {
+    sel.value = 'keep';
+    sel.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(200);
+    app.play();
+    await sleep(400);
+    app.pause();
+    await sleep(150);
+    let renders = 0;
+    const origRender = app.canvas.render.bind(app.canvas);
+    app.canvas.render = (a) => { renders++; return origRender(a); };
+    await sleep(700);
+    app.canvas.render = origRender;
+    ok(renders <= 2, '累积保持模式：暂停后不再持续出帧', `700ms 内重画 ${renders} 次`);
+  }
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>暂存曲线组在切换坐标系时不能被覆盖、恢复后不能超过 12 条</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>暂存曲线组：切到单曲线坐标系时不能整组被覆盖；恢复后明面曲线不超过 12 条</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷（setKind 的「暂存」分支）：
+//   st.parkedPlots = st.plots.slice(1);   // 直接整组覆盖
+// 场景：手改过的存档 / 分享链接里同时带着满仓的明面曲线（12 条）和满仓的
+// 暂存曲线（12 条）—— 直角坐标系下 plots=12、parked=12 是合法载荷。
+// 此时切到参数方程（单曲线坐标系）：本该把多出来的 11 条并进暂存组，
+// 旧实现却把已有的 12 条暂存曲线整组覆盖掉 → 数据静默丢失；
+// 切回直角坐标系时恢复出来的是 11 条，不是原来的 12+12。
+// 另外：恢复是 plots.concat(parked)，两组都满仓时恢复出 24 条 —— 超过
+// 「同屏最多 12 条曲线」的上限（配色槽位、面板行数都按 12 设计）。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const mk = (n, tag) => Array.from({ length: n }, (_, i) => ({
+    id: `probe-${tag}-${i}`, text: `x+${i}`, text2: '', visible: true,
+  }));
+  const st = app.state;
+  // 造出「明面 12 条 + 暂存 12 条」的满仓状态（直角坐标系）
+  st.kind = 'cartesian';
+  st.plots = mk(12, 'pl');
+  st.parkedPlots = mk(12, 'pk');
+  st.parkedKind = 'cartesian';
+
+  app.setKind('parametric');
+  await sleep(200);
+  const parkedAfter = st.parkedPlots ? st.parkedPlots.length : 0;
+  const shownAfter = st.plots.length;
+  ok(shownAfter === 1, '切到单曲线坐标系后明面只留一条', `${shownAfter} 条`);
+  ok(parkedAfter >= 12, '已有的暂存曲线没有被整组覆盖掉', `暂存 ${parkedAfter} 条`);
+
+  app.setKind('cartesian');
+  await sleep(200);
+  const restored = st.plots.length;
+  ok(restored <= 12, '恢复后明面曲线不超过 12 条上限', `${restored} 条`);
+  ok(restored >= 12, '恢复后明面曲线没有少于原来已有的条数', `${restored} 条`);
+  // 一条都不能丢：恢复不下的（超出 12 条上限的）仍留在暂存位
+  const left = st.parkedPlots?.length || 0;
+  ok(restored + left === 13, '恢复过程没有丢曲线（明面 + 暂存 = 原来的 13 条）',
+    `${restored} + ${left}`);
+
+  // 正常流程：12 条明面曲线切到参数方程（暂存 11 条）再切回来 → 12 条全回来，暂存位清空
+  st.kind = 'cartesian';
+  st.plots = mk(12, 'pl2');
+  st.parkedPlots = null;
+  st.parkedKind = null;
+  app.setKind('parametric');
+  await sleep(150);
+  ok(st.parkedPlots?.length === 11, '正常流程：切走时暂存 11 条', `${st.parkedPlots?.length} 条`);
+  app.setKind('cartesian');
+  await sleep(150);
+  ok(st.plots.length === 12, '正常流程：切回来恢复 12 条', `${st.plots.length} 条`);
+  ok(!st.parkedPlots || !st.parkedPlots.length, '正常流程：恢复后暂存位清空',
+    `${st.parkedPlots?.length ?? 0} 条`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

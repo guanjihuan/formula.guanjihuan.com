@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>参数面板：滑块与数值框必须显示同一个值</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1200px; height: 700px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>参数面板：滑块位置、数值框、真实取值必须是同一个数</h1>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+// ① <input type=range> 会把滑块位置吸附到「以 min 为原点、步长 step」的网格上，
+//    而参数值可以不在网格上（数值框能填任意数）→ 滑块显示 0.36、数值框显示
+//    0.355、真实取值 0.355：同一个参数三个数。用户「碰一下滑块」就把值改成
+//    0.36，他并没有打算改这个参数。
+// ② 数值框在参数开启动画时不再跟随 cfg.v（refresh 里的 !cfg.animOn 守卫）：
+//    「批量复位」把 cfg.v 改成区间中值后，框里还是旧值，用户在框里按一下
+//    回车就把复位结果又改了回去。
+// ③ z 范围输入非法时被改成「自动」（null），而不是还原原来的值：用户改一个
+//    数，却换来一个他没要求的画面变化（曲面突然延伸到数据最小值下面）。
+// ④ 导出时长填 0 时，体积预估按动画时长（6 秒）算，实际导出只有 0.5 秒。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const st = app.state;
+  const itemOf = (name) => [...win.document.querySelectorAll('#param-items .param-item')]
+    .find((i) => i._name === name);
+
+  // 准备一个带参数的直角坐标公式
+  st.kind = 'cartesian';
+  st.plots = [{ id: 'p1', text: 'A*sin(x)', text2: '', visible: true }];
+  st.paramCfg = Object.create(null);
+  app.structuralChange(true);
+  await sleep(200);
+
+  // ① 数值框填一个不在步长网格上的值
+  const cfg = st.paramCfg.A;
+  ok(!!cfg, '参数 A 建了档', Object.keys(st.paramCfg).join(','));
+  if (cfg) {
+    cfg.min = -3; cfg.max = 5; cfg.step = 0.01;
+    app.valuesChanged();
+    await sleep(120);
+    const item = itemOf('A');
+    item._num.value = '0.355';
+    item._num.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    const onGrid = (v) => Math.abs((v - cfg.min) / cfg.step - Math.round((v - cfg.min) / cfg.step)) < 1e-9;
+    ok(onGrid(cfg.v), '① 取值落在滑块的步长网格上', `cfg.v=${cfg.v}`);
+    ok(Math.abs(parseFloat(item._slider.value) - cfg.v) < 1e-9,
+      '① 滑块显示的数就是真实取值', `slider=${item._slider.value} cfg.v=${cfg.v}`);
+    ok(Math.abs(parseFloat(item._num.value) - cfg.v) < 1e-9,
+      '① 数值框显示的数就是真实取值', `num=${item._num.value} cfg.v=${cfg.v}`);
+    // 碰一下滑块（不改位置）不应改值
+    const before = cfg.v;
+    item._slider.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(80);
+    ok(cfg.v === before, '① 碰一下滑块不会悄悄改值', `${before} → ${cfg.v}`);
+
+    // ② 动画参数的数值框要跟着 cfg.v 走
+    cfg.animOn = true;
+    cfg.min = 1; cfg.max = 20; cfg.step = 0.5; cfg.v = 7;
+    app.valuesChanged();
+    await sleep(120);
+    const item2 = itemOf('A');
+    win.document.getElementById('btn-param-reset').click();
+    await sleep(150);
+    const item3 = itemOf('A');
+    ok(Math.abs(parseFloat(item3._num.value) - cfg.v) < 1e-9,
+      '② 批量复位后数值框显示的是复位后的值', `num=${item3._num.value} cfg.v=${cfg.v}`);
+    // 在框里按回车（不改内容）不应把复位结果改回去
+    const afterReset = cfg.v;
+    item3._num.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(100);
+    ok(cfg.v === afterReset, '② 数值框回车不会把复位结果改回去', `${afterReset} → ${cfg.v}`);
+  }
+
+  // ⑤ 写入参数值的其他路径也必须落在滑块的步长网格上（§132）
+  //   · 批量复位（工具栏「全部复位」）
+  //   · 改上下限（⚙ 里的 min/max —— 网格的原点就是 min，改完原点就变了）
+  //   · 改步长（换网格）
+  // 之前这些路径不对齐：滑块显示 0.36、数值框显示 0.355、真实取值 0.355 ——
+  // 用户「碰一下滑块」就把值改了（他并没有打算改这个参数）。
+  {
+    const cfg5 = st.paramCfg.A;
+    cfg5.animOn = false;
+    cfg5.min = -3; cfg5.max = 5.03; cfg5.step = 0.01;
+    cfg5.v = 0.355;                    // 故意放在网格外
+    app.valuesChanged();
+    await sleep(150);
+    const onGrid = (c) => Math.abs((c.v - c.min) / c.step - Math.round((c.v - c.min) / c.step)) < 1e-9;
+    const same = (item, c, tag) => {
+      ok(onGrid(c), `${tag} 取值落在步长网格上`, `v=${c.v} min=${c.min} step=${c.step}`);
+      ok(Math.abs(parseFloat(item._slider.value) - c.v) < 1e-9,
+        `${tag} 滑块显示的数就是真实取值`, `slider=${item._slider.value} v=${c.v}`);
+      ok(Math.abs(parseFloat(item._num.value) - c.v) < 1e-9,
+        `${tag} 数值框显示的数就是真实取值`, `num=${item._num.value} v=${c.v}`);
+    };
+
+    // ⑤-1 批量复位（中值 1.015 本来不在 0.01 网格上）
+    win.document.getElementById('btn-param-reset').click();
+    await sleep(180);
+    same(itemOf('A'), cfg5, '⑤-1 批量复位');
+
+    // ⑤-2 改下限：网格原点变成 -2.735，原来的值多半不在新网格上
+    const it5 = itemOf('A');
+    const advNums = it5.querySelectorAll('.p-adv input[type=number]');
+    advNums[0].value = '-2.735';
+    advNums[0].dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(180);
+    same(itemOf('A'), cfg5, '⑤-2 改下限');
+
+    // ⑤-3 改步长：换网格
+    const it5b = itemOf('A');
+    const stepSel5 = it5b.querySelector('.p-adv select');
+    stepSel5.value = '0.1';
+    stepSel5.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(180);
+    same(itemOf('A'), cfg5, '⑤-3 改步长');
+  }
+
+  // ③ z 范围非法输入要还原原值
+  st.kind = 'surface';
+  st.plots = [{ id: 's1', text: 'sin(x)', text2: '', visible: true }];
+  st.view3d.zMin = 0; st.view3d.zMax = 3;
+  app.structuralChange(true);
+  await sleep(200);
+  const zin = win.document.getElementById('v3-zmin');
+  if (zin) {
+    zin.value = '5';
+    zin.dispatchEvent(new win.Event('change', { bubbles: true }));
+    await sleep(120);
+    ok(st.view3d.zMin === 0, '③ 非法 z 范围被还原成原来的值', `zMin=${st.view3d.zMin}`);
+    ok(st.view3d.zMax === 3, '③ 另一个边界没被动', `zMax=${st.view3d.zMax}`);
+    ok(String(zin.value) === '0', '③ 输入框回填成原来的值', `box=${zin.value}`);
+  } else {
+    ok(false, '③ 找得到 z 下限输入框');
+  }
+
+  // ④ 导出时长填 0：体积预估按 0.5 秒算（与导出实际夹取一致），不是按动画时长
+  const dlg = app.exportDlg;
+  dlg.fmt = 'gif';
+  dlg.renderBody();
+  await sleep(80);
+  const dur = win.document.getElementById('ex-duration');
+  const noteFor = async (v) => {
+    dur.value = String(v);
+    dur.dispatchEvent(new win.Event('input', { bubbles: true }));
+    await sleep(120);
+    return dlg.sizeNoteText();
+  };
+  const n0 = await noteFor(0);
+  const n05 = await noteFor(0.5);
+  const n6 = await noteFor(6);
+  ok(n0 === n05, '④ 时长填 0 与填 0.5 的预估一致（都按 0.5 秒算）', `0: ${n0} | 0.5: ${n05}`);
+  ok(n0 !== n6, '④ 时长填 0 不按动画时长估体积', `0: ${n0} | 6: ${n6}`);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

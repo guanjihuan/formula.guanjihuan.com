@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>越界提醒行为锁</title>
+<style> body { font: 13px system-ui; margin: 16px; } #app { width: 1200px; height: 700px; } pre { background:#f6f6f6; padding:10px; white-space:pre-wrap; }</style>
+</head>
+<body>
+<iframe id="app" src="../index.html" width="1200" height="700"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 「曲线在窗口外」提醒（_warnOutOfWindow）的行为锁：
+//   ① autoY 开（窗口自动跟随）：巨大振幅的公式不提醒 —— 窗口自己会撑开；
+//   ② autoY 关 + 新公式明显超出窗口 → 一次提醒（说明如何恢复跟随）；
+//   ③ 10 秒节流：不连弹；
+//   ④ 轻微出界（渲染网格 refine 能修、拖两下就能对上的量级）不提醒。
+// 注意：测试页共享 profile 的 localStorage —— 上一个测试留下的草稿可能
+// autoY=false（预设语义：给出 y 范围的预设关闭自动适配）。开头显式拨到
+// 要测的状态，断言只看「提醒与状态的关系」，不看冷启动的默认值。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+const doc = win.document;
+let app = null;
+for (let i = 0; i < 100 && !app; i++) { app = win.__app; if (!app) await sleep(100); }
+ok(!!app, '应用加载');
+const toasts = [];
+const wrap = doc.getElementById('toast-wrap');
+const mo = new MutationObserver(() => { for (const t of [...wrap.children]) if (!toasts.includes(t.textContent)) toasts.push(t.textContent); });
+mo.observe(wrap, { childList: true, subtree: true });
+const ta = doc.querySelector('#plot-list textarea.f-input');
+const setF = async (txt) => { ta.value = txt; ta.dispatchEvent(new win.Event('input', { bubbles: true })); await sleep(600); };
+// 起点先拨回直角坐标 + autoY 开（不看草稿带来的默认值）
+app.state.kind = 'cartesian';
+app.state.view2d.autoY = true;
+app.recompile(false, true, { skipResults: true });
+await sleep(200);
+ok(app.state.view2d.autoY === true, `① 前置 autoY 开`);
+await setF('1e6*sin(x)');
+ok(app.state.view2d.autoY === true, `① 公式后 autoY 仍开`, String(app.state.view2d.autoY));
+ok(Math.abs(app.state.view2d.yMax) > 1e5, `① 窗口跟着撑大（yMax=${app.state.view2d.yMax.toPrecision(4)}）`);
+ok(!toasts.some((t) => t.includes('超出') && t.includes('y 范围')), '① autoY 开：巨大振幅不提醒（窗口自动跟上）',
+  toasts.filter((t) => t.includes('y 范围')).join('|') || '无提醒');
+// ② 关掉（模拟用户接管）→ 把窗口拨回小（现实场景：用户手动框了个小窗口），
+//    再改公式到明显出界 —— autoY 关着，窗口不会自己撑开 → 该提醒
+app.state.view2d.autoY = false;
+app.state.view2d.yMin = -1.45; app.state.view2d.yMax = 1.45;
+app.rerender();
+app._oowToastAt = 0;   // 上面的 recompile 可能已经触发过一轮并盖了节流章：只测这一条路径
+ok(app.state.view2d.autoY === false, `② 前置手动关`);
+toasts.length = 0;
+await setF('2e5*sin(x)');
+ok(toasts.some((t) => t.includes('超出') && t.includes('y 范围')), '② autoY 关 + 明显出界 → 一次提醒', JSON.stringify(toasts));
+// ③ 节流
+toasts.length = 0;
+await setF('3e5*sin(x)');
+ok(!toasts.some((t) => t.includes('超出') && t.includes('y 范围')), '③ 节流：不连弹', JSON.stringify(toasts));
+// ④ 轻微出界不提醒（振幅 1.2 vs 窗口约 ±1.16：出界样本 < 一半）
+app.state.view2d.autoY = true;
+app.recompile(false, true, { skipResults: true }); await sleep(200);
+await setF('1.15*sin(x)');
+await sleep(200);
+app.state.view2d.autoY = false;
+app.rerender(); await sleep(100);
+toasts.length = 0;
+await setF('1.2*sin(x)');
+ok(!toasts.some((t) => t.includes('超出') && t.includes('y 范围')), '④ 轻微出界不提醒', JSON.stringify(toasts));
+// 收尾：草稿拨回默认（不把测试的中间态留给下一个测试）
+app.state.view2d.autoY = true;
+app.rerender(); await sleep(50);
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

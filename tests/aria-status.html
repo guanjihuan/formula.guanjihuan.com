@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读屏状态栏：没输入 / 输了但画不出来，要分清</title>
+<style>
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; margin: 16px; }
+  #app { width: 1100px; height: 620px; border: 1px solid #ccc; }
+  pre { background: #f6f6f6; padding: 10px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>读屏状态栏（#plot-status）：「没输入公式」与「输入了但画不出来」必须分清</h1>
+<iframe id="app" src="../index.html" width="1100" height="620"></iframe>
+<pre id="out">RUNNING</pre>
+<script type="module">
+// 曾经的缺陷：
+// 状态栏只有两种说法 ——「绘图区为空：请在左侧输入一个公式」和
+// 「所有曲线已被隐藏」。用户明明已经输入了公式、只是公式写错编译不过，
+// 状态栏还在喊「请输入一个公式」：对着已经输入了公式的用户喊。
+// 读屏用户更是无从知道错在哪（可见的错误条不一定被念到）。
+// 现在补上第三种说法：已输入但画不出来，并带上出错原因。
+const results = [];
+const ok = (cond, name, extra = '') => results.push({ ok: !!cond, name, extra });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bail = (what, err) => {
+  document.getElementById('out').textContent =
+    `FAIL  ${what} — ${(err && (err.stack || err.message)) || err}\nRESULT: FAIL`;
+};
+window.addEventListener('error', (e) => bail('页面异常', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => bail('未处理的 Promise 拒绝', e.reason));
+
+const frame = document.getElementById('app');
+await new Promise((r) => { frame.addEventListener('load', r, { once: true }); });
+const win = frame.contentWindow;
+let app = null;
+for (let i = 0; i < 100; i++) { if (win.__app) { app = win.__app; break; } await sleep(100); }
+
+if (!app) {
+  ok(false, '应用加载');
+} else {
+  const st = app.state;
+  const statusText = () => {
+    const el = win.document.getElementById('plot-status');
+    return el ? (el.textContent || '').trim() : '';
+  };
+  const setFormula = async (text) => {
+    st.plots = [{ id: 'p1', text, text2: '', visible: true }];
+    app.structuralChange(true);
+    await sleep(220);
+  };
+
+  // ① 什么都没输入：状态栏引导去输入公式
+  await setFormula('');
+  const s1 = statusText();
+  ok(s1.includes('请在左侧输入一个公式'), '① 没输入时引导去输入公式', s1);
+
+  // ② 输入了但公式编译不过：不能再说「请输入公式」
+  await setFormula('min 2 1');
+  const s2 = statusText();
+  ok(!s2.includes('请在左侧输入一个公式'),
+    '② 已输入但画不出来时，不再喊「请输入公式」', s2);
+  ok(s2.includes('无法绘制') || s2.includes('画不出来'),
+    '② 状态栏说明「画不出来」', s2);
+  ok(s2.includes('min'),
+    '② 状态栏带上出错原因', s2);
+
+  // ③ 画出来了：状态栏报当前显示的曲线
+  await setFormula('A*sin(x)');
+  const s3 = statusText();
+  ok(s3.includes('当前显示'), '③ 正常时状态栏描述当前画面', s3);
+
+  // ④ 全部隐藏：还是「被隐藏」，不是「画不出来」
+  await setFormula('A*sin(x)');
+  st.plots = [{ id: 'p1', text: 'A*sin(x)', text2: '', visible: false }];
+  app.structuralChange(true);
+  await sleep(220);
+  const s4 = statusText();
+  ok(s4.includes('已被隐藏'), '④ 全部隐藏时说「被隐藏」', s4);
+}
+
+const bad = results.filter((r) => !r.ok);
+const lines = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? '  — ' + r.extra : ''}`);
+lines.push('');
+lines.push(`RESULT: ${bad.length ? 'FAIL' : 'PASS'}（${bad.length} 项失败）`);
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>
